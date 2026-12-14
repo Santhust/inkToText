@@ -1,0 +1,74 @@
+"""Pure-Python geometry helpers for lasso hit-testing and the eraser."""
+from __future__ import annotations
+
+from inktotext.model.types import Page, Point, Stroke
+
+
+def _on_segment(p: Point, a: Point, b: Point, eps: float = 1e-9) -> bool:
+    """True if p lies on segment a–b (used so polygon edges count as inside)."""
+    cross = (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x)
+    if abs(cross) > eps:
+        return False
+    return (
+        min(a.x, b.x) - eps <= p.x <= max(a.x, b.x) + eps
+        and min(a.y, b.y) - eps <= p.y <= max(a.y, b.y) + eps
+    )
+
+
+def point_in_polygon(p: Point, polygon: list[Point]) -> bool:
+    """Ray-casting test; points on an edge count as inside."""
+    n = len(polygon)
+    if n == 0:
+        return False
+    if n == 1:
+        return p == polygon[0]
+    for i in range(n):
+        if _on_segment(p, polygon[i], polygon[(i + 1) % n]):
+            return True
+    inside = False
+    for i in range(n):
+        a, b = polygon[i], polygon[(i + 1) % n]
+        if (a.y > p.y) != (b.y > p.y):  # edge straddles the horizontal ray
+            x_cross = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if x_cross > p.x:
+                inside = not inside
+    return inside
+
+
+def point_segment_distance(p: Point, a: Point, b: Point) -> float:
+    dx, dy = b.x - a.x, b.y - a.y
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0:
+        return ((p.x - a.x) ** 2 + (p.y - a.y) ** 2) ** 0.5
+    t = max(0.0, min(1.0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / length_sq))
+    proj_x, proj_y = a.x + t * dx, a.y + t * dy
+    return ((p.x - proj_x) ** 2 + (p.y - proj_y) ** 2) ** 0.5
+
+
+def stroke_hit_by_eraser(stroke: Stroke, point: Point, radius: float) -> bool:
+    """Used to decide whether the eraser brush touches any part of a stroke."""
+    pts = stroke.points
+    if not pts:
+        return False
+    if len(pts) == 1:
+        return ((pts[0].x - point.x) ** 2 + (pts[0].y - point.y) ** 2) ** 0.5 <= radius
+    return any(
+        point_segment_distance(point, pts[i], pts[i + 1]) <= radius
+        for i in range(len(pts) - 1)
+    )
+
+
+def strokes_inside_polygon(
+    page: Page, polygon: list[Point], min_fraction: float = 0.5
+) -> list[Stroke]:
+    """Lasso rule: selected when *more than* min_fraction of points are inside."""
+    if len(polygon) < 3:
+        return []
+    selected = []
+    for stroke in page.strokes:
+        if not stroke.points:
+            continue
+        inside = sum(point_in_polygon(p, polygon) for p in stroke.points)
+        if inside / len(stroke.points) > min_fraction:
+            selected.append(stroke)
+    return selected
