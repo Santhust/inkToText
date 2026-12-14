@@ -6,9 +6,11 @@ the fallback for anything missing/corrupt in storage.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 FILTER_KINDS = ("off", "ema", "one_euro")
+_HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 POINTER_SHAPES = ("dot_circle", "crosshair", "dot", "circle")
 
 
@@ -48,6 +50,9 @@ class StrokeSettings:
     pointer_shape: str = "dot_circle"  # "dot_circle"|"crosshair"|"dot"|"circle"
     pointer_size_px: int = 24
 
+    # Last-used pen color (hex), applied to new strokes.
+    pen_color: str = "#111111"
+
     def validate(self) -> None:
         """Clamp everything to sane ranges; unknown enums fall back."""
         self.min_width = min(50.0, max(0.1, float(self.min_width)))
@@ -65,6 +70,10 @@ class StrokeSettings:
             self.input_filter_kind = "one_euro"
         if self.pointer_shape not in POINTER_SHAPES:
             self.pointer_shape = "dot_circle"
+        if not _HEX_COLOR.match(self.pen_color or ""):
+            self.pen_color = "#111111"
+        else:
+            self.pen_color = self.pen_color.lower()
 
     def width_at(self, pressure: float) -> float:
         p = pressure if pressure > 0 else self.default_pressure

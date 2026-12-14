@@ -10,7 +10,7 @@ import time
 from enum import Enum
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import (
+from PySide6.QtGui import (  # noqa: F401  (QColor used for pen color)
     QBrush, QColor, QMouseEvent, QPainter, QPen, QPolygonF, QTabletEvent, QUndoStack, QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -62,6 +62,7 @@ class CanvasView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.NoDrag)  # panning handled manually
 
         self._tool = Tool.PEN
+        self._pen_color = "#111111"
         self._items: dict[str, StrokeItem] = {}
         self._selected: set[str] = set()
 
@@ -93,6 +94,15 @@ class CanvasView(QGraphicsView):
     @property
     def tool(self) -> Tool:
         return self._tool
+
+    @property
+    def pen_color(self) -> str:
+        return self._pen_color
+
+    def set_pen_color(self, color: str) -> None:
+        parsed = QColor(color)
+        if parsed.isValid():
+            self._pen_color = parsed.name().lower()
 
     def set_tool(self, tool: Tool) -> None:
         self._tool = tool
@@ -254,7 +264,7 @@ class CanvasView(QGraphicsView):
         self._resumed_after_barrel = False
         self._last_raw_point = first
         first = self._input_filter.filter(first)  # first point passes through
-        self._building = Stroke()
+        self._building = Stroke(color=self._pen_color)
         self._building.points.append(first)
         self._live_item = StrokeItem(self._building, settings=self._settings,
                                     live=True)

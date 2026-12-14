@@ -1,7 +1,7 @@
 import pytest
 
-from inktotext.io.page_io import load_page, save_page
-from inktotext.model import Page, Point, Stroke
+from inktotext.io.page_io import load_document, load_page, save_document, save_page
+from inktotext.model import Document, Page, Point, Stroke
 
 
 def sample_page() -> Page:
@@ -32,6 +32,26 @@ def test_dict_round_trip():
 def test_unknown_version_rejected():
     with pytest.raises(ValueError):
         Page.from_dict({"version": 999, "strokes": []})
+    with pytest.raises(ValueError):
+        Document.from_dict({"version": 999, "pages": []})
+
+
+def test_document_round_trip(tmp_path):
+    doc = Document(pages=[
+        sample_page(),
+        Page(strokes=[Stroke(points=[Point(9, 9, 0.25, 42)], color="#1d4ed8")]),
+    ], current_index=1)
+    path = tmp_path / "doc.json"
+    save_document(doc, path)
+    assert load_document(path) == doc
+
+
+def test_legacy_single_page_file_loads_as_document(tmp_path):
+    page = sample_page()
+    path = tmp_path / "legacy.json"
+    save_page(page, path)  # version-1 single-page format
+    doc = load_document(path)
+    assert doc.pages == [page] and doc.current_index == 0
 
 
 def test_missing_fields_get_defaults(tmp_path):

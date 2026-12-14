@@ -30,7 +30,10 @@ python -m pytest -q       # model / lasso / JSON — no display needed
 - **Ctrl+wheel** zooms at the cursor. **Ctrl+0** fits the page.
 - **Ctrl+Z / Ctrl+Y** undo/redo (add stroke, erase, delete selection).
 - **Del** deletes the lasso selection.
-- **Ctrl+S** saves JSON, **Ctrl+E** exports PNG (2× page size, white background).
+- **Ctrl+S** saves JSON (multi-page document), **Ctrl+E** exports PNG (2× page size, white background).
+- **Page menu** (`Ctrl+Shift+N`, `PgUp`/`PgDn`): add/delete/switch pages; the toolbar shows `Page x / y`. Undo history is per page. Old single-page JSON files still open.
+- **Pen color:** toolbar swatch button with a fixed writing palette (ink black, midnight blue, royal blue, crimson, bordeaux, forest green, plum, warm brown, slate gray) plus a custom color picker; the last-used color is remembered.
+- **Help → Keyboard Shortcuts** lists all shortcuts.
 - **File → Recent Files** reopens one of the last 5 saved/opened pages (persisted across restarts).
 - **Edit → Preferences (Ctrl+,)** tunes input smoothing (Off / EMA / One Euro + parameters), render smoothing, stroke widths, and the pen pointer shape/size (dot+circle by default; the Eraser tool shows a brush-sized circle). Settings persist across restarts. If handwriting feels laggy ("drag"), try EMA or a higher One Euro `min_cutoff`. `INKTOTEXT_DEBUG=1` enables per-stroke point/spacing logging.
 

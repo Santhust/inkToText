@@ -7,11 +7,14 @@ from dataclasses import fields
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QUndoStack
-from PySide6.QtWidgets import QFileDialog, QMainWindow, QMenu, QMessageBox, QToolBar
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap, QUndoStack
+from PySide6.QtWidgets import (
+    QColorDialog, QDialog, QFileDialog, QLabel, QMainWindow, QMenu, QMessageBox,
+    QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QVBoxLayout,
+)
 
-from inktotext.io.page_io import load_page, save_page
-from inktotext.model.types import Page
+from inktotext.io.page_io import load_document, save_document
+from inktotext.model.types import Document, Page
 from inktotext.ui.canvas import CanvasView, Tool
 from inktotext.ui.preferences_dialog import PreferencesDialog
 from inktotext.ui.tuning import StrokeSettings
@@ -26,6 +29,61 @@ _TOOL_ACTIONS = [
     ("Pan", Tool.PAN, "H"),
 ]
 
+# Fixed writing palette: inks that read well on white paper.
+PEN_COLORS = [
+    ("Ink Black", "#111111"),
+    ("Midnight Blue", "#1b2a6b"),
+    ("Royal Blue", "#1d4ed8"),
+    ("Crimson", "#b91c1c"),
+    ("Bordeaux", "#8a1538"),
+    ("Forest Green", "#166534"),
+    ("Plum", "#7e22ce"),
+    ("Warm Brown", "#92400e"),
+    ("Slate Gray", "#475569"),
+]
+
+SHORTCUTS = [
+    ("P", "Pen tool"),
+    ("E", "Eraser tool"),
+    ("L", "Lasso tool"),
+    ("H", "Pan tool"),
+    ("Hold Space + drag", "Pan canvas temporarily"),
+    ("Middle-drag", "Pan canvas"),
+    ("Ctrl + wheel", "Zoom at cursor"),
+    ("Ctrl+0", "Fit page to window"),
+    ("Ctrl+Z", "Undo"),
+    ("Ctrl+Shift+Z / Ctrl+Y", "Redo"),
+    ("Del", "Delete lasso selection"),
+    ("Ctrl+N", "New document"),
+    ("Ctrl+Shift+N", "New page (after current)"),
+    ("PgUp / PgDn", "Previous / next page"),
+    ("—", "Delete page (Page menu, no shortcut)"),
+    ("Ctrl+O", "Open"),
+    ("Ctrl+S", "Save"),
+    ("Ctrl+Shift+S", "Save As"),
+    ("Ctrl+E", "Export PNG"),
+    ("Ctrl+,", "Preferences"),
+    ("Ctrl+Q", "Quit"),
+]
+
+
+class KeyboardShortcutsDialog(QDialog):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Keyboard Shortcuts")
+        self.resize(520, 480)
+        table = QTableWidget(len(SHORTCUTS), 2)
+        table.setHorizontalHeaderLabels(["Shortcut", "Action"])
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        for row, (keys, action) in enumerate(SHORTCUTS):
+            table.setItem(row, 0, QTableWidgetItem(keys))
+            table.setItem(row, 1, QTableWidgetItem(action))
+        table.horizontalHeader().setStretchLastSection(True)
+        table.resizeColumnsToContents()
+        layout = QVBoxLayout(self)
+        layout.addWidget(table)
+
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
@@ -36,7 +94,11 @@ class MainWindow(QMainWindow):
         self._undo_stack = QUndoStack(self)
         self._qsettings = QSettings("inkToText", "inkToText")
         self._settings = self._load_stroke_settings()
+        self._document = Document()
+        self._dirty = False
         self._canvas = CanvasView(self._undo_stack, self, self._settings)
+        self._canvas.set_page(self._document.current_page)
+        self._canvas.set_pen_color(self._settings.pen_color)
         self.setCentralWidget(self._canvas)
 
         self._current_path: Path | None = None
@@ -47,18 +109,28 @@ class MainWindow(QMainWindow):
         self._recent_menu: QMenu | None = None
         self._render_action: QAction | None = None
         self._filter_action: QAction | None = None
+        self._toolbar: QToolBar | None = None
+        self._page_label: QLabel | None = None
+        self._prev_page_action: QAction | None = None
+        self._next_page_action: QAction | None = None
+        self._delete_page_action: QAction | None = None
+        self._color_button: QToolButton | None = None
+        self._color_actions: dict[str, QAction] = {}
         self._tool_actions: dict[Tool, QAction] = {}
         self._build_toolbar()
         self._build_menus()
+        self._update_page_ui()
+        self._sync_color_ui()
         self._canvas.zoom_changed.connect(
             lambda s: self.statusBar().showMessage(f"Zoom {s:.0%}"))
         self._canvas.set_tool(Tool.PEN)
-        self._undo_stack.indexChanged.connect(lambda _: self._refresh_title())
+        self._undo_stack.indexChanged.connect(self._on_stack_changed)
         QTimer.singleShot(0, self._canvas.fit_page)
 
     # ---------------------------------------------------------------- setup
     def _build_toolbar(self) -> None:
         bar = QToolBar("Tools", self)
+        self._toolbar = bar
         self.addToolBar(bar)
         group = QActionGroup(self)
         group.setExclusive(True)
@@ -86,8 +158,18 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self._action("Quit", "Ctrl+Q", self.close))
 
         edit_menu = self.menuBar().addMenu("&Edit")
-        edit_menu.addAction(self._undo_stack.createUndoAction(self))
-        edit_menu.addAction(self._undo_stack.createRedoAction(self))
+        # createUndoAction/createRedoAction come with NO shortcuts bound in
+        # this PySide6 version — bind the standard ones explicitly or
+        # Ctrl+Z/Ctrl+Y silently do nothing.
+        undo_action = self._undo_stack.createUndoAction(self)
+        undo_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Undo))
+        edit_menu.addAction(undo_action)
+        redo_action = self._undo_stack.createRedoAction(self)
+        redo_action.setShortcuts([
+            QKeySequence(QKeySequence.StandardKey.Redo),
+            QKeySequence("Ctrl+Shift+Z"),
+        ])
+        edit_menu.addAction(redo_action)
         edit_menu.addSeparator()
         edit_menu.addAction(self._action(
             "Delete selection", "Del", self._canvas.delete_selection))
@@ -109,6 +191,26 @@ class MainWindow(QMainWindow):
                                        and self._settings.input_filter_kind != "off")
         self._filter_action.triggered.connect(self._on_filter_toggled)
         view_menu.addAction(self._filter_action)
+
+        page_menu = self.menuBar().addMenu("&Page")
+        page_menu.addAction(self._action("New Page", "Ctrl+Shift+N", self._new_page))
+        self._delete_page_action = self._action(
+            "Delete Page", "", self._delete_current_page)
+        page_menu.addAction(self._delete_page_action)
+        page_menu.addSeparator()
+        self._prev_page_action = self._action(
+            "Previous Page", "PgUp", lambda: self._switch_page(self._document.current_index - 1))
+        self._next_page_action = self._action(
+            "Next Page", "PgDown", lambda: self._switch_page(self._document.current_index + 1))
+        page_menu.addAction(self._prev_page_action)
+        page_menu.addAction(self._next_page_action)
+
+        help_menu = self.menuBar().addMenu("&Help")
+        help_menu.addAction(self._action(
+            "Keyboard Shortcuts", "", lambda: KeyboardShortcutsDialog(self).exec()))
+
+        self._build_color_controls()
+        self._build_page_controls()
 
     def _action(self, text: str, shortcut: str, slot) -> QAction:
         action = QAction(text, self)
@@ -159,20 +261,139 @@ class MainWindow(QMainWindow):
         dialog = PreferencesDialog(self._settings, self)
         if dialog.exec():  # nonzero == Accepted
             self._canvas.apply_settings()
+            self._canvas.set_pen_color(self._settings.pen_color)
             self._save_stroke_settings()
             self._sync_view_toggles()
+            self._sync_color_ui()
+
+    # ------------------------------------------------------------ pen color
+    @staticmethod
+    def _swatch_icon(hex_color: str) -> QIcon:
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(QColor(hex_color))
+        return QIcon(pixmap)
+
+    def _build_color_controls(self) -> None:
+        assert self._toolbar is not None
+        self._toolbar.addSeparator()
+        self._toolbar.addWidget(QLabel("Pen color:", self._toolbar))
+        self._color_button = QToolButton(self._toolbar)
+        self._color_button.setFixedSize(28, 24)
+        self._color_button.setToolTip("Pen color")
+        menu = QMenu(self._color_button)
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        for name, hex_color in PEN_COLORS:
+            action = QAction(self._swatch_icon(hex_color), name, self)
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda _checked=False, h=hex_color: self._set_pen_color(h))
+            group.addAction(action)
+            menu.addAction(action)
+            self._color_actions[hex_color] = action
+        menu.addSeparator()
+        custom = QAction("Custom color…", self)
+        custom.triggered.connect(self._choose_custom_color)
+        menu.addAction(custom)
+        self._color_button.setMenu(menu)
+        self._color_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._toolbar.addWidget(self._color_button)
+
+    def _set_pen_color(self, hex_color: str) -> None:
+        self._canvas.set_pen_color(hex_color)
+        self._settings.pen_color = self._canvas.pen_color
+        self._save_stroke_settings()
+        self._sync_color_ui()
+
+    def _choose_custom_color(self) -> None:
+        chosen = QColorDialog.getColor(
+            QColor(self._canvas.pen_color), self, "Choose pen color")
+        if chosen.isValid():
+            self._set_pen_color(chosen.name())
+
+    def _sync_color_ui(self) -> None:
+        if self._color_button is None:
+            return
+        current = self._canvas.pen_color.lower()
+        self._color_button.setStyleSheet(f"background-color: {current};")
+        for hex_color, action in self._color_actions.items():
+            action.setChecked(hex_color.lower() == current)
+
+    # --------------------------------------------------------------- pages
+    def _build_page_controls(self) -> None:
+        assert self._toolbar is not None
+        self._toolbar.addSeparator()
+        self._toolbar.addAction(self._prev_page_action)
+        self._page_label = QLabel("Page 1 / 1", self._toolbar)
+        self._toolbar.addWidget(self._page_label)
+        self._toolbar.addAction(self._next_page_action)
+
+    def _update_page_ui(self) -> None:
+        doc = self._document
+        if self._page_label is not None:
+            self._page_label.setText(f"Page {doc.current_index + 1} / {len(doc.pages)}")
+        for action, enabled in (
+            (self._prev_page_action, doc.current_index > 0),
+            (self._next_page_action, doc.current_index < len(doc.pages) - 1),
+            (self._delete_page_action, len(doc.pages) > 1),
+        ):
+            if action is not None:
+                action.setEnabled(enabled)
+
+    def _switch_page(self, index: int) -> None:
+        if not (0 <= index < len(self._document.pages)) or index == self._document.current_index:
+            return
+        self._document.current_index = index
+        self._canvas.set_page(self._document.current_page)
+        self._undo_stack.clear()  # undo history is per-page
+        self._update_page_ui()
+        self._canvas.fit_page()
+
+    def _new_page(self) -> None:
+        self._document.add_page()
+        self._dirty = True
+        self._canvas.set_page(self._document.current_page)
+        self._undo_stack.clear()
+        self._update_page_ui()
+        self._refresh_title()
+        self._canvas.fit_page()
+
+    def _delete_current_page(self) -> None:
+        doc = self._document
+        if len(doc.pages) <= 1:
+            return
+        strokes = len(doc.current_page.strokes)
+        if strokes:
+            answer = QMessageBox.question(
+                self, "Delete page",
+                f"Delete this page? It contains {strokes} stroke(s).",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        doc.delete_current_page()
+        self._dirty = True
+        self._canvas.set_page(doc.current_page)
+        self._undo_stack.clear()
+        self._update_page_ui()
+        self._refresh_title()
+        self._canvas.fit_page()
 
     # ---------------------------------------------------------------- files
-    def _refresh_title(self) -> None:
+    def _on_stack_changed(self, _index: int) -> None:
         try:
-            dirty = not self._undo_stack.isClean()
+            if not self._undo_stack.isClean():
+                self._dirty = True
         except RuntimeError:  # stack C++ object gone during interpreter teardown
             return
+        self._refresh_title()
+
+    def _refresh_title(self) -> None:
         name = self._current_path.name if self._current_path else "Untitled"
-        self.setWindowTitle(f"{'*' if dirty else ''}{name} — inkToText")
+        self.setWindowTitle(f"{'*' if self._dirty else ''}{name} — inkToText")
 
     def _confirm_discard(self) -> bool:
-        if self._undo_stack.isClean():
+        if not self._dirty:
             return True
         answer = QMessageBox.question(
             self, "Unsaved changes", "Discard unsaved changes?",
@@ -180,17 +401,20 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.No)
         return answer == QMessageBox.StandardButton.Yes
 
-    def _open_page(self, page: Page, path: Path) -> None:
-        self._canvas.set_page(page)
+    def _open_document(self, document: Document, path: Path) -> None:
+        self._document = document
+        self._canvas.set_page(document.current_page)
         self._undo_stack.clear()
         self._current_path = path
+        self._dirty = False
         self._undo_stack.setClean()
+        self._update_page_ui()
         self._refresh_title()
         self._canvas.fit_page()
 
     def _new(self) -> None:
         if self._confirm_discard():
-            self._open_page(Page(), Path("Untitled"))
+            self._open_document(Document(), Path("Untitled"))
 
     # --------------------------------------------------------- recent files
     def _rebuild_recent_menu(self) -> None:
@@ -240,13 +464,13 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard():
             return
         try:
-            page = load_page(path_str)
+            document = load_document(path_str)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Open failed", str(exc))
             self._remove_recent(path_str)
             return
         path = Path(path_str)
-        self._open_page(page, path)
+        self._open_document(document, path)
         self._add_recent(path)
 
     def _save(self) -> None:
@@ -264,11 +488,12 @@ class MainWindow(QMainWindow):
 
     def _write(self, path: Path) -> None:
         try:
-            save_page(self._canvas.page, path)
+            save_document(self._document, path)
         except OSError as exc:
             QMessageBox.warning(self, "Save failed", str(exc))
             return
         self._current_path = path
+        self._dirty = False
         self._undo_stack.setClean()
         self._refresh_title()
         self._add_recent(path)

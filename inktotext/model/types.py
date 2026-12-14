@@ -4,7 +4,8 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 1        # single-page files
+DOCUMENT_SCHEMA_VERSION = 2  # multi-page files
 DEFAULT_PAGE_WIDTH = 2480   # A4 portrait at ~150 DPI (scene units)
 DEFAULT_PAGE_HEIGHT = 3508
 
@@ -74,20 +75,78 @@ class Page:
         return next((s for s in self.strokes if s.id == stroke_id), None)
 
     # --- serialization ---
-    def to_dict(self) -> dict:
+    def to_page_dict(self) -> dict:
+        """Page content without a schema version (embedded in documents)."""
         return {
-            "version": SCHEMA_VERSION,
             "width": self.width,
             "height": self.height,
             "strokes": [s.to_dict() for s in self.strokes],
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Page":
-        if data.get("version") != SCHEMA_VERSION:
-            raise ValueError(f"unsupported page version: {data.get('version')!r}")
+    def from_page_dict(cls, data: dict) -> "Page":
         return cls(
             width=float(data.get("width", DEFAULT_PAGE_WIDTH)),
             height=float(data.get("height", DEFAULT_PAGE_HEIGHT)),
             strokes=[Stroke.from_dict(s) for s in data.get("strokes", [])],
         )
+
+    def to_dict(self) -> dict:
+        return {"version": SCHEMA_VERSION, **self.to_page_dict()}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Page":
+        if data.get("version") != SCHEMA_VERSION:
+            raise ValueError(f"unsupported page version: {data.get('version')!r}")
+        return cls.from_page_dict(data)
+
+
+@dataclass
+class Document:
+    """A multi-page notebook: ordered pages plus the current one."""
+    pages: list[Page] = field(default_factory=lambda: [Page()])
+    current_index: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.pages:
+            self.pages = [Page()]
+        self.current_index = max(0, min(self.current_index, len(self.pages) - 1))
+
+    @property
+    def current_page(self) -> Page:
+        return self.pages[self.current_index]
+
+    def add_page(self) -> Page:
+        """Insert a blank page after the current one and select it."""
+        current = self.current_page
+        page = Page(width=current.width, height=current.height)
+        self.pages.insert(self.current_index + 1, page)
+        self.current_index += 1
+        return page
+
+    def delete_current_page(self) -> bool:
+        """Remove the current page; always keeps at least one page."""
+        if len(self.pages) <= 1:
+            return False
+        del self.pages[self.current_index]
+        self.current_index = min(self.current_index, len(self.pages) - 1)
+        return True
+
+    def to_dict(self) -> dict:
+        return {
+            "version": DOCUMENT_SCHEMA_VERSION,
+            "current_index": self.current_index,
+            "pages": [p.to_page_dict() for p in self.pages],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Document":
+        version = data.get("version")
+        if version == DOCUMENT_SCHEMA_VERSION:
+            return cls(
+                pages=[Page.from_page_dict(p) for p in data.get("pages", [])],
+                current_index=int(data.get("current_index", 0)),
+            )
+        if version == SCHEMA_VERSION:  # legacy single-page file
+            return cls(pages=[Page.from_dict(data)])
+        raise ValueError(f"unsupported document version: {version!r}")

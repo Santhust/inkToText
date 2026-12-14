@@ -1,6 +1,6 @@
 import sys
 
-from inktotext.model import Page, Point, Stroke
+from inktotext.model import Document, Page, Point, Stroke
 from inktotext.model.geometry import stroke_hit_by_eraser
 
 
@@ -31,6 +31,24 @@ def test_eraser_hit_testing():
     assert stroke_hit_by_eraser(stroke, Point(105, 0), radius=10)   # near endpoint
     assert not stroke_hit_by_eraser(stroke, Point(50, 50), radius=10)
     assert not stroke_hit_by_eraser(Stroke(), Point(0, 0), radius=10)
+
+
+def test_document_add_and_delete_pages():
+    doc = Document()
+    assert len(doc.pages) == 1 and doc.current_index == 0
+    doc.current_page.add_stroke(Stroke(points=[Point(1, 1)]))
+    doc.add_page()
+    assert len(doc.pages) == 2 and doc.current_index == 1
+    assert doc.pages[0].strokes and not doc.current_page.strokes
+    assert doc.delete_current_page() is True
+    assert len(doc.pages) == 1 and doc.current_index == 0
+    assert doc.delete_current_page() is False  # never below one page
+    assert len(doc.pages) == 1
+
+
+def test_document_current_index_clamped():
+    assert Document(pages=[Page(), Page()], current_index=99).current_index == 1
+    assert Document(pages=[]).pages  # empty input still yields one page
 
 
 def test_single_point_stroke_hit():
