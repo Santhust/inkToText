@@ -4,6 +4,8 @@ commands. It never builds model objects from rendered items.
 """
 from __future__ import annotations
 
+import logging
+import os
 import time
 from enum import Enum
 
@@ -19,10 +21,17 @@ from inktotext.io.png_export import export_png as render_png_to_file
 from inktotext.model.geometry import stroke_hit_by_eraser, strokes_inside_polygon
 from inktotext.model.types import Page, Point, Stroke
 from inktotext.ui.commands import AddStrokeCommand, RemoveStrokesCommand
+from inktotext.ui.cursor import make_eraser_cursor, make_pointer_cursor
+from inktotext.ui.input_filter import EMAFilter2D, OneEuroFilter2D, PassthroughFilter
 from inktotext.ui.stroke_item import StrokeItem
+from inktotext.ui.tuning import StrokeSettings
+
+logger = logging.getLogger(__name__)
+if os.environ.get("INKTOTEXT_DEBUG") and not logging.getLogger().handlers:
+    logging.basicConfig(level=logging.DEBUG,
+                        format="%(levelname)s %(name)s: %(message)s")
 
 MOUSE_PRESSURE = 0.5       # fallback pressure for plain mouse input
-MIN_POINT_DISTANCE = 0.75  # scene units; drops duplicate samples
 ERASER_RADIUS_PX = 14.0    # on-screen brush radius, converted to scene units
 ZOOM_MIN, ZOOM_MAX = 0.05, 16.0
 
@@ -37,9 +46,12 @@ class Tool(Enum):
 class CanvasView(QGraphicsView):
     zoom_changed = Signal(float)
 
-    def __init__(self, undo_stack: QUndoStack, parent=None) -> None:
+    def __init__(self, undo_stack: QUndoStack, parent=None,
+                 settings: StrokeSettings | None = None) -> None:
         super().__init__(parent)
         self._undo_stack = undo_stack
+        self._settings = settings or StrokeSettings()
+        self._input_filter = self._make_input_filter()
         self._page = Page()
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
@@ -58,6 +70,10 @@ class CanvasView(QGraphicsView):
         self._input_source: str | None = None  # "tablet" | "mouse"
         self._building: Stroke | None = None
         self._live_item: StrokeItem | None = None
+        self._pen_events_seen = 0
+        self._dedup_dropped = 0
+        self._last_raw_point: Point | None = None
+        self._resumed_after_barrel = False
         self._erasing: dict[str, Stroke] | None = None
         self._barrel_erasing = False  # erase session started via pen barrel button
         self._lasso_points: list[Point] = []
@@ -80,13 +96,16 @@ class CanvasView(QGraphicsView):
 
     def set_tool(self, tool: Tool) -> None:
         self._tool = tool
-        cursors = {
-            Tool.PEN: Qt.CursorShape.CrossCursor,
-            Tool.ERASER: Qt.CursorShape.CrossCursor,
-            Tool.LASSO: Qt.CursorShape.CrossCursor,
-            Tool.PAN: Qt.CursorShape.OpenHandCursor,
-        }
-        self.setCursor(cursors[tool])
+        if tool is Tool.PEN:
+            s = self._settings
+            self.setCursor(make_pointer_cursor(s.pointer_shape, s.pointer_size_px))
+        elif tool is Tool.ERASER:
+            # Circle sized to the actual eraser brush footprint.
+            self.setCursor(make_eraser_cursor(int(ERASER_RADIUS_PX * 2)))
+        elif tool is Tool.LASSO:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:  # PAN
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
 
     def set_page(self, page: Page) -> None:
         self._selected.clear()
@@ -137,10 +156,47 @@ class CanvasView(QGraphicsView):
         for stroke in self._page.strokes:
             self._on_stroke_added(stroke)
 
+    # ------------------------------------------------------------- settings
+    def _make_input_filter(self):
+        s = self._settings
+        if not s.input_filter_enabled or s.input_filter_kind == "off":
+            return PassthroughFilter()
+        if s.input_filter_kind == "ema":
+            return EMAFilter2D(s.ema_alpha)
+        return OneEuroFilter2D(s.one_euro_min_cutoff, s.one_euro_beta,
+                               s.one_euro_d_cutoff)
+
+    def set_render_smoothing(self, enabled: bool) -> None:
+        self._settings.render_smoothing = enabled
+        for item in self._items.values():
+            item.rebuild()
+        if self._live_item is not None:
+            self._live_item.rebuild()
+
+    def set_input_filter_enabled(self, enabled: bool) -> None:
+        self._settings.input_filter_enabled = enabled
+        if enabled and self._settings.input_filter_kind == "off":
+            self._settings.input_filter_kind = "one_euro"  # restore last algorithm
+        self._input_filter = self._make_input_filter()  # takes effect next stroke
+
+    def refresh_cursor(self) -> None:
+        self.set_tool(self._tool)  # regenerates the cursor for the active tool
+
+    def apply_settings(self) -> None:
+        """Preferences dialog accepted: rebuild filter, cursor, and items."""
+        self._settings.validate()
+        self._input_filter = self._make_input_filter()
+        self.refresh_cursor()
+        for item in self._items.values():
+            item.rebuild()
+        if self._live_item is not None:
+            self._live_item.rebuild()
+
     def _on_stroke_added(self, stroke: Stroke) -> None:
         if stroke.id in self._items:
             return
-        item = StrokeItem(stroke, highlighted=stroke.id in self._selected)
+        item = StrokeItem(stroke, highlighted=stroke.id in self._selected,
+                          settings=self._settings)
         self._items[stroke.id] = item
         self._scene.addItem(item)
 
@@ -162,15 +218,20 @@ class CanvasView(QGraphicsView):
         return self.transform().m11()
 
     def _to_point(self, pos: QPointF, pressure: float, timestamp: int) -> Point:
-        scene_pos = self.mapToScene(pos.toPoint())
+        # Preserve sub-pixel fractions: never round via toPoint() here — at
+        # fit-to-page zoom (~0.21) one view pixel is ~5 scene units, and
+        # integer snapping makes diagonals into staircases. PySide6's
+        # mapToScene has no QPointF overload, but the inverted viewport
+        # transform is exactly mapToScene for float points.
+        scene_pos = self.viewportTransform().inverted()[0].map(pos)
         return Point(scene_pos.x(), scene_pos.y(), pressure, timestamp)
 
-    @staticmethod
-    def _far_enough(points: list[Point], point: Point) -> bool:
+    def _far_enough(self, points: list[Point], point: Point) -> bool:
         if not points:
             return True
         last = points[-1]
-        return (point.x - last.x) ** 2 + (point.y - last.y) ** 2 >= MIN_POINT_DISTANCE ** 2
+        return (point.x - last.x) ** 2 + (point.y - last.y) ** 2 \
+            >= self._settings.min_point_distance ** 2
 
     def _effective_tool(self, eraser_tip: bool, barrel_held: bool = False) -> Tool | None:
         """The eraser end — and the barrel button held while drawing — always
@@ -185,9 +246,18 @@ class CanvasView(QGraphicsView):
     # -- stroke lifecycle --------------------------------------------------
     def _begin_pen(self, first: Point) -> None:
         self._mode = Tool.PEN
+        # Fresh filter state seeded from this pen-down's raw point, so no
+        # state (or curve) can leak in from a previous stroke.
+        self._input_filter.reset()
+        self._pen_events_seen = 1  # the press sample itself
+        self._dedup_dropped = 0
+        self._resumed_after_barrel = False
+        self._last_raw_point = first
+        first = self._input_filter.filter(first)  # first point passes through
         self._building = Stroke()
         self._building.points.append(first)
-        self._live_item = StrokeItem(self._building)
+        self._live_item = StrokeItem(self._building, settings=self._settings,
+                                    live=True)
         self._scene.addItem(self._live_item)
         self._live_item.append_point(first)
 
@@ -205,6 +275,8 @@ class CanvasView(QGraphicsView):
     def _commit_erase(self) -> None:
         if self._erasing:
             touched = list(self._erasing.values())
+            logger.debug("erase commit: touched=%d via_barrel=%s source=%s",
+                         len(touched), self._barrel_erasing, self._input_source)
             self._erasing = None
             self._undo_stack.push(RemoveStrokesCommand(
                 self._page, touched, self._on_stroke_added, self._on_stroke_removed,
@@ -231,10 +303,15 @@ class CanvasView(QGraphicsView):
 
     def _continue(self, point: Point) -> None:
         if self._mode is Tool.PEN and self._building is not None:
+            self._pen_events_seen += 1
+            self._last_raw_point = point  # remember pre-filter sample for flush
+            point = self._input_filter.filter(point)
             if self._far_enough(self._building.points, point):
                 self._building.points.append(point)
                 assert self._live_item is not None
                 self._live_item.append_point(point)
+            else:
+                self._dedup_dropped += 1
         elif self._mode is Tool.ERASER:
             self._erase_at(point)
         elif self._mode is Tool.LASSO:
@@ -242,14 +319,59 @@ class CanvasView(QGraphicsView):
                 self._lasso_points.append(point)
                 self._update_lasso_item()
 
+    def _log_stroke_stats(self, stroke: Stroke) -> None:
+        """Enable with INKTOTEXT_DEBUG=1. Answers 'are points being dropped,
+        and how far apart are they on fast strokes?'"""
+        pts = stroke.points
+        if len(pts) < 2:
+            logger.debug("stroke source=%s points=%d events_seen=%d",
+                         self._input_source, len(pts), self._pen_events_seen)
+            return
+        spacings = [
+            ((b.x - a.x) ** 2 + (b.y - a.y) ** 2) ** 0.5
+            for a, b in zip(pts, pts[1:])
+        ]
+        total = sum(spacings)
+        logger.debug(
+            "stroke source=%s raw_events=%d stored_points=%d dedup_dropped=%d "
+            "length=%.1f avg_spacing=%.2f min_spacing=%.2f max_spacing=%.2f",
+            self._input_source, self._pen_events_seen, len(pts),
+            self._dedup_dropped, total,
+            total / len(spacings), min(spacings), max(spacings))
+
+    def _flush_endpoint(self, stroke: Stroke) -> None:
+        """Make the stored stroke end exactly at the final raw sample:
+        replace the last point if flush lands within dedupe range of it,
+        otherwise append. Filter lag must not clip letter tails."""
+        if self._last_raw_point is None or not stroke.points:
+            return
+        raw = self._input_filter.flush(self._last_raw_point)
+        last = stroke.points[-1]
+        dist = ((raw.x - last.x) ** 2 + (raw.y - last.y) ** 2) ** 0.5
+        if dist < self._settings.render_dedupe_distance:
+            stroke.points[-1] = raw
+        elif dist > 1e-9:
+            stroke.points.append(raw)
+
     def _finish(self) -> None:
         if self._mode is Tool.PEN and self._building is not None:
             if self._live_item is not None:
                 self._scene.removeItem(self._live_item)
             stroke, self._building, self._live_item = self._building, None, None
             if stroke.points:
-                self._undo_stack.push(AddStrokeCommand(
-                    self._page, stroke, self._on_stroke_added, self._on_stroke_removed))
+                self._flush_endpoint(stroke)
+                if self._resumed_after_barrel and len(stroke.points) < 2:
+                    # Barrel released, nib lifted without moving: not a dot
+                    # the user drew — committing it would steal the first
+                    # Ctrl+Z from the erase that preceded it.
+                    logger.debug("discard stray resumed-after-barrel point")
+                else:
+                    self._log_stroke_stats(stroke)
+                    self._undo_stack.push(AddStrokeCommand(
+                        self._page, stroke, self._on_stroke_added,
+                        self._on_stroke_removed))
+            self._resumed_after_barrel = False
+            self._last_raw_point = None
         elif self._mode is Tool.ERASER:
             self._commit_erase()  # also clears _barrel_erasing
         elif self._mode is Tool.LASSO:
@@ -266,6 +388,8 @@ class CanvasView(QGraphicsView):
         self._building = self._live_item = None
         self._erasing = None
         self._barrel_erasing = False
+        self._resumed_after_barrel = False
+        self._last_raw_point = None
         self._lasso_points = []
         self._mode = self._input_source = None
         self._panning = False
@@ -327,6 +451,13 @@ class CanvasView(QGraphicsView):
         # Pen barrel (side) button, reported as the right mouse button.
         barrel_held = bool(event.buttons() & Qt.MouseButton.RightButton)
         point = self._to_point(event.position(), event.pressure(), int(event.timestamp()))
+        if (event.type() == event.Type.TabletPress and self._mode is not None
+                and self._input_source == "tablet" and not barrel_held
+                and not self._panning):
+            # Pen-down with no barrel button while a stroke is active means a
+            # release was missed; finish the old stroke instead of leaking it.
+            logger.debug("tablet press while stroke active; finishing previous stroke")
+            self._finish()
         if event.type() == event.Type.TabletPress and self._mode is None and not self._panning:
             if self._tool is Tool.PAN:
                 self._begin_pan(event.position())
@@ -358,6 +489,7 @@ class CanvasView(QGraphicsView):
             # step and resume drawing a fresh stroke from here.
             self._commit_erase()
             self._begin_pen(point)
+            self._resumed_after_barrel = True
         else:
             self._continue(point)
 

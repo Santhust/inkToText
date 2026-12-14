@@ -1,24 +1,33 @@
 """Rendering only: turns a model Stroke into QGraphicsItems.
 
-Knows nothing about input events; the canvas feeds it finished (or
-in-progress) model strokes and it draws them. Width varies by pressure:
-each segment uses the average pressure of its two endpoints.
+Knows nothing about input events. Two modes:
+- live=True (while drawing): items are appended incrementally per point —
+  cheap, no smoothing — so pen feel stays responsive on long strokes.
+- final (committed/loaded): wholesale rebuild; with render smoothing on
+  a filled outline polygon from path_builder (WindingFill, so overlapping
+  outline at sharp turns fills instead of punching white holes), else raw
+  segments. Raw model points are never modified here.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPen
-from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsItemGroup, QGraphicsLineItem
+import shiboken6
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QBrush, QColor, QPainterPath, QPen
+from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsItemGroup, QGraphicsLineItem, QGraphicsPathItem, QGraphicsPolygonItem
 
 from inktotext.model.types import Point, Stroke
+from inktotext.ui import path_builder
+from inktotext.ui.tuning import StrokeSettings
 
 HIGHLIGHT_COLOR = QColor(0x1E90FF)
 HIGHLIGHT_WIDTH_FACTOR = 3.0
+_NO_PEN = QPen(Qt.PenStyle.NoPen)
 
 
-def segment_width(stroke: Stroke, p1: Point, p2: Point) -> float:
-    avg_pressure = (p1.pressure + p2.pressure) / 2.0
-    return stroke.base_width * (0.4 + 1.6 * avg_pressure)
+def segment_width(stroke: Stroke, p1: Point, p2: Point,
+                  settings: StrokeSettings | None = None) -> float:
+    settings = settings or StrokeSettings()
+    return settings.width_at((p1.pressure + p2.pressure) / 2.0)
 
 
 def _pen(color: QColor, width: float) -> QPen:
@@ -30,51 +39,104 @@ def _pen(color: QColor, width: float) -> QPen:
 
 
 class StrokeItem(QGraphicsItemGroup):
-    """One stroke drawn as round-capped segments (plus a tap-dot)."""
+    """One stroke. Live items grow incrementally; rebuild() finalizes."""
 
-    def __init__(self, stroke: Stroke, highlighted: bool = False) -> None:
+    def __init__(self, stroke: Stroke, highlighted: bool = False,
+                 settings: StrokeSettings | None = None, live: bool = False) -> None:
         super().__init__()
         self.stroke_id = stroke.id
         self._stroke = stroke
+        self._settings = settings or StrokeSettings()
+        self._live = live
         self._prev: Point | None = None
-        self.set_highlighted(highlighted)
+        self._live_path: QPainterPath | None = None
+        self._live_path_item: QGraphicsPathItem | None = None
+        self._highlighted = False
+        if not live:
+            self.set_highlighted(highlighted)
 
-    # --- live drawing -------------------------------------------------
+    # --- live drawing: one growing path item, O(1) work per point -------
     def append_point(self, point: Point) -> None:
+        # The canvas has already appended `point` to stroke.points.
+        if not self._live:
+            self.rebuild()
+            return
+        color = QColor(self._stroke.color)
         if self._prev is None:
-            self._add_dot(point)
+            width = segment_width(self._stroke, point, point, self._settings)
+            self.addToGroup(self._dot(point, color, width))
+            self._live_path = QPainterPath(QPointF(point.x, point.y))
+            self._live_path_item = QGraphicsPathItem(self._live_path)
+            self._live_path_item.setPen(_pen(color, width))
+            self.addToGroup(self._live_path_item)
         else:
-            self._add_segment(self._prev, point)
+            assert self._live_path is not None and self._live_path_item is not None
+            self._live_path.lineTo(QPointF(point.x, point.y))
+            self._live_path_item.setPath(self._live_path)
+            self._live_path_item.setPen(_pen(
+                color, segment_width(self._stroke, self._prev, point,
+                                     self._settings)))
         self._prev = point
 
-    # --- wholesale (re)build: load, undo/redo, selection change -------
+    # --- wholesale (re)build: finalize, load, undo/redo, selection -----
     def set_highlighted(self, highlighted: bool) -> None:
-        for child in list(self.childItems()):
-            self.removeFromGroup(child)
-        stroke = self._stroke
-        if highlighted:
+        if highlighted != self._highlighted or not self.childItems():
+            self._highlighted = highlighted
+            self.rebuild()
+
+    def rebuild(self) -> None:
+        self._live = False  # from now on this item renders the final form
+        self._live_path = self._live_path_item = None
+        self._clear_children()
+        stroke, settings = self._stroke, self._settings
+        if self._highlighted:
             for item in self._items_for(stroke, HIGHLIGHT_COLOR, HIGHLIGHT_WIDTH_FACTOR):
                 self.addToGroup(item)
         for item in self._items_for(stroke, QColor(stroke.color), 1.0):
             self.addToGroup(item)
         self._prev = stroke.points[-1] if stroke.points else None
 
+    def _clear_children(self) -> None:
+        # removeFromGroup alone would leave the old items in the scene.
+        for child in list(self.childItems()):
+            scene = child.scene()
+            self.removeFromGroup(child)
+            if scene is not None:
+                scene.removeItem(child)
+            shiboken6.delete(child)
+
     def _items_for(self, stroke: Stroke, color: QColor, factor: float):
-        pts = stroke.points
-        if not pts:
+        if not stroke.points:
             return
+        settings = self._settings
+        if settings.render_smoothing:
+            outline = path_builder.outline_polygon(
+                stroke.points, settings.min_width, settings.max_width,
+                subdivisions=settings.flatten_subdivisions,
+                width_factor=factor, default_pressure=settings.default_pressure,
+                epsilon=settings.render_dedupe_distance)
+            if outline:
+                item = QGraphicsPolygonItem(
+                    [QPointF(x, y) for x, y in outline])
+                # WindingFill: self-overlapping outline (sharp turns, legacy
+                # duplicate-heavy strokes) fills solid instead of punching
+                # even-odd holes (white gaps).
+                item.setFillRule(Qt.FillRule.WindingFill)
+                item.setPen(_NO_PEN)
+                item.setBrush(QBrush(color))
+                yield item
+            return
+        # Smoothing off: raw straight segments with per-segment width.
+        pts = path_builder.dedupe_points(stroke.points,
+                                         settings.render_dedupe_distance)
         if len(pts) == 1:
-            yield self._dot(pts[0], color, segment_width(stroke, pts[0], pts[0]) * factor)
+            yield self._dot(pts[0], color,
+                            segment_width(stroke, pts[0], pts[0], settings) * factor)
             return
         for a, b in zip(pts, pts[1:]):
             line = QGraphicsLineItem(a.x, a.y, b.x, b.y)
-            line.setPen(_pen(color, segment_width(stroke, a, b) * factor))
+            line.setPen(_pen(color, segment_width(stroke, a, b, settings) * factor))
             yield line
-
-    def _add_segment(self, a: Point, b: Point) -> None:
-        line = QGraphicsLineItem(a.x, a.y, b.x, b.y)
-        line.setPen(_pen(QColor(self._stroke.color), segment_width(self._stroke, a, b)))
-        self.addToGroup(line)
 
     def _dot(self, point: Point, color: QColor, width: float) -> QGraphicsEllipseItem:
         r = width / 2.0
@@ -82,7 +144,3 @@ class StrokeItem(QGraphicsItemGroup):
         item.setPen(_pen(color, 0))
         item.setBrush(color)
         return item
-
-    def _add_dot(self, point: Point) -> None:
-        width = segment_width(self._stroke, point, point)
-        self.addToGroup(self._dot(point, QColor(self._stroke.color), width))

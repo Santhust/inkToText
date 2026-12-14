@@ -31,6 +31,8 @@ python -m pytest -q       # model / lasso / JSON — no display needed
 - **Ctrl+Z / Ctrl+Y** undo/redo (add stroke, erase, delete selection).
 - **Del** deletes the lasso selection.
 - **Ctrl+S** saves JSON, **Ctrl+E** exports PNG (2× page size, white background).
+- **File → Recent Files** reopens one of the last 5 saved/opened pages (persisted across restarts).
+- **Edit → Preferences (Ctrl+,)** tunes input smoothing (Off / EMA / One Euro + parameters), render smoothing, stroke widths, and the pen pointer shape/size (dot+circle by default; the Eraser tool shows a brush-sized circle). Settings persist across restarts. If handwriting feels laggy ("drag"), try EMA or a higher One Euro `min_cutoff`. `INKTOTEXT_DEBUG=1` enables per-stroke point/spacing logging.
 
 ## Layout
 
