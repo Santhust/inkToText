@@ -25,6 +25,8 @@ class OcrSettings:
     openai_base_url: str = ""  # empty -> env OPENAI_BASE_URL, else default
     timeout_s: float = 30.0
     debug_save_png: bool = False
+    auto_copy_to_clipboard: bool = False
+    replace_selection_with_text: bool = False
 
     def validate(self) -> None:
         if self.provider not in PROVIDERS:
@@ -33,6 +35,8 @@ class OcrSettings:
         self.openai_model = (self.openai_model or "").strip()
         self.openai_base_url = (self.openai_base_url or "").strip().rstrip("/")
         self.timeout_s = min(300.0, max(1.0, float(self.timeout_s)))
+        self.auto_copy_to_clipboard = bool(self.auto_copy_to_clipboard)
+        self.replace_selection_with_text = bool(self.replace_selection_with_text)
 
 
 def _env(name: str) -> str:

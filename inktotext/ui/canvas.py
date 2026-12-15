@@ -301,6 +301,27 @@ class CanvasView(QGraphicsView):
                 stack.push(cmd)
             stack.endMacro()
 
+    def replace_strokes_with_text(self, stroke_ids: list[str],
+                                  block: TextBlock) -> bool:
+        """OCR replace-in-place: remove ``stroke_ids`` (all must still be on
+        the current page) and insert ``block`` as one macro undo step, then
+        select the new block. False = nothing changed (stale selection)."""
+        strokes = [self._page.get_stroke(sid) for sid in stroke_ids]
+        if not strokes or any(s is None for s in strokes):
+            return False
+        self._commit_text_edit()
+        self._sel_cancel()
+        stack = self._undo_stack
+        stack.beginMacro("Replace handwriting with text")
+        stack.push(RemoveStrokesCommand(
+            self._page, strokes, self._on_stroke_added,
+            self._on_stroke_removed, "Replace handwriting with text"))
+        stack.push(AddTextCommand(
+            self._page, block, self._on_text_added, self._on_text_removed))
+        stack.endMacro()
+        self._apply_selection({block.id})
+        return True
+
     def export_png(self, path: str) -> None:
         was_selected = set(self._selected)
         for sid in was_selected:  # highlights must not leak into the export

@@ -10,7 +10,7 @@ from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap, QUndoStack
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QColorDialog, QDialog, QDockWidget,
+    QAbstractSpinBox, QApplication, QCheckBox, QColorDialog, QDialog, QDockWidget,
     QDoubleSpinBox, QFileDialog, QLabel, QLineEdit, QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit, QPushButton, QSlider, QSpinBox,
     QTableWidget, QTableWidgetItem, QTextEdit, QToolBar, QToolButton,
@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
 )
 
 from inktotext.io.page_io import load_document, save_document
-from inktotext.model.types import Document, Page
+from inktotext.model.geometry import points_bounds
+from inktotext.model.types import Document, Page, TextBlock
 from inktotext.ocr import create_provider
 from inktotext.ocr.base import OCRProvider
 from inktotext.ocr.rasterize import rasterize_strokes
@@ -82,7 +83,7 @@ SHORTCUTS = [
     ("Ctrl+Z", "Undo"),
     ("Ctrl+Shift+Z / Ctrl+Y", "Redo"),
     ("Del", "Delete lasso selection"),
-    ("Ctrl+T", "Convert selection to text (OCR)"),
+    ("Ctrl+T", "Convert selection to text (OCR; optional auto-copy / replace-in-place in the OCR dock)"),
     ("Ctrl+N", "New document"),
     ("Ctrl+Shift+N", "New page (after current)"),
     ("PgUp / PgDn", "Previous / next page"),
@@ -151,6 +152,9 @@ class MainWindow(QMainWindow):
         self._ocr_action: QAction | None = None
         self._ocr_thread: QThread | None = None
         self._ocr_worker: OCRWorker | None = None
+        self._pending_ocr: dict | None = None
+        self._ocr_auto_copy_check: QCheckBox | None = None
+        self._ocr_replace_check: QCheckBox | None = None
         self._ocr_status_label: QLabel | None = None
         self._undo_action: QAction | None = None
         self._redo_action: QAction | None = None
@@ -342,6 +346,7 @@ class MainWindow(QMainWindow):
             self._update_ocr_status()
             self._sync_view_toggles()
             self._sync_color_ui()
+            self._sync_ocr_option_ui()
 
     # ------------------------------------------------------------------- OCR
     def _load_ocr_settings(self) -> OcrSettings:
@@ -364,6 +369,32 @@ class MainWindow(QMainWindow):
             self._qsettings.setValue(f"ocr/{f.name}", getattr(self._ocr_settings, f.name))
         self._qsettings.sync()
 
+    def _on_ocr_options_toggled(self, _checked: bool = False) -> None:
+        if self._ocr_auto_copy_check is not None:
+            self._ocr_settings.auto_copy_to_clipboard = (
+                self._ocr_auto_copy_check.isChecked())
+        if self._ocr_replace_check is not None:
+            self._ocr_settings.replace_selection_with_text = (
+                self._ocr_replace_check.isChecked())
+        self._ocr_settings.validate()
+        self._save_ocr_settings()
+
+    def _sync_ocr_option_ui(self) -> None:
+        for check, value in (
+                (self._ocr_auto_copy_check,
+                 self._ocr_settings.auto_copy_to_clipboard),
+                (self._ocr_replace_check,
+                 self._ocr_settings.replace_selection_with_text)):
+            if check is not None:
+                check.blockSignals(True)
+                check.setChecked(value)
+                check.blockSignals(False)
+
+    def _set_ocr_options_enabled(self, enabled: bool) -> None:
+        for check in (self._ocr_auto_copy_check, self._ocr_replace_check):
+            if check is not None:
+                check.setEnabled(enabled)
+
     def _build_ocr_panel(self) -> None:
         dock = QDockWidget("Recognized text", self)
         dock.setObjectName("ocrDock")
@@ -383,6 +414,25 @@ class MainWindow(QMainWindow):
         self._ocr_copy_button.setEnabled(False)
         self._ocr_copy_button.clicked.connect(self._copy_ocr_text)
         layout.addWidget(self._ocr_copy_button)
+        self._ocr_auto_copy_check = QCheckBox(
+            "Copy recognized text to clipboard automatically", body)
+        self._ocr_auto_copy_check.setObjectName("ocr_auto_copy_check")
+        self._ocr_auto_copy_check.setChecked(
+            self._ocr_settings.auto_copy_to_clipboard)
+        self._ocr_auto_copy_check.setToolTip(
+            "Put the recognized text on the clipboard as soon as OCR finishes")
+        self._ocr_auto_copy_check.toggled.connect(self._on_ocr_options_toggled)
+        layout.addWidget(self._ocr_auto_copy_check)
+        self._ocr_replace_check = QCheckBox(
+            "Replace selected handwriting with recognized text (undoable)", body)
+        self._ocr_replace_check.setObjectName("ocr_replace_check")
+        self._ocr_replace_check.setChecked(
+            self._ocr_settings.replace_selection_with_text)
+        self._ocr_replace_check.setToolTip(
+            "Remove the selected strokes and put the recognized text on the "
+            "page in their place; Ctrl+Z brings the handwriting back")
+        self._ocr_replace_check.toggled.connect(self._on_ocr_options_toggled)
+        layout.addWidget(self._ocr_replace_check)
         dock.setWidget(body)
         dock.hide()
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
@@ -499,6 +549,21 @@ class MainWindow(QMainWindow):
             self._show_ocr_error(str(exc))
             return
         saved = self._save_debug_png(png)
+        # Snapshot for finish-time auto-copy / replace. The request is
+        # async, so capture the toggles, page, stroke points, bbox and
+        # colour now; on completion a page switch or any edit to those
+        # strokes aborts the replacement (the text still lands in the dock).
+        all_points = [p for s in strokes for p in s.points]
+        self._pending_ocr = {
+            "page": self._canvas.page,
+            "points": {s.id: list(s.points) for s in strokes},
+            "bounds": points_bounds(all_points),
+            "color": strokes[0].color,
+            "font_size": self._canvas.text_font_size,
+            "auto_copy": self._ocr_settings.auto_copy_to_clipboard,
+            "replace": self._ocr_settings.replace_selection_with_text,
+        }
+        self._set_ocr_options_enabled(False)
         self._ocr_dock.show()
         self._ocr_dock.raise_()
         self._ocr_text.setPlainText("Recognizing…")
@@ -540,21 +605,58 @@ class MainWindow(QMainWindow):
     def _finish_ocr_thread(self) -> None:
         self._ocr_thread = None
         self._ocr_worker = None
+        self._set_ocr_options_enabled(True)
         self._on_selection_changed(len(self._canvas.selected_strokes()))
+
+    def _apply_pending_ocr(self, text: str) -> list[str]:
+        """Finish-time side effects: auto-copy, then replace-in-place.
+        Returns status fragments. Empty text never copies or replaces."""
+        notes: list[str] = []
+        pending, self._pending_ocr = self._pending_ocr, None
+        if pending is None or not text.strip():
+            return notes
+        if pending["auto_copy"]:
+            QApplication.clipboard().setText(text)
+            notes.append("copied to clipboard")
+        if pending["replace"]:
+            placed = False
+            bounds = pending["bounds"]
+            page = pending["page"]
+            if (bounds is not None and page is self._canvas.page
+                    and page is self._document.current_page):
+                ids = list(pending["points"])
+                unchanged = all(
+                    (s := page.get_stroke(sid)) is not None
+                    and s.points == pending["points"][sid]
+                    for sid in ids)
+                if unchanged:
+                    block = TextBlock(
+                        x=bounds[0], y=bounds[1], text=text,
+                        color=pending["color"],
+                        font_size=pending["font_size"])
+                    placed = self._canvas.replace_strokes_with_text(ids, block)
+            notes.append("handwriting replaced with text (Ctrl+Z to undo)"
+                         if placed else
+                         "not placed on page (selection changed or page switched)")
+        return notes
 
     def _on_ocr_finished(self, text: str) -> None:
         self._finish_ocr_thread()
         self._ocr_text.setEnabled(True)
         self._ocr_text.setPlainText(text)
         self._ocr_copy_button.setEnabled(bool(text.strip()))
-        self.statusBar().showMessage(
-            f"Recognized {len(text)} characters via "
-            f"{self._provider.name} ({self._provider.model_name})", 5000)
+        notes = self._apply_pending_ocr(text)
+        message = (f"Recognized {len(text)} characters via "
+                   f"{self._provider.name} ({self._provider.model_name})")
+        if notes:
+            message += "; " + "; ".join(notes)
+        self.statusBar().showMessage(message, 5000)
         if not text.strip():
             self._ocr_error_label.setText("No text was recognized in the selection.")
             self._ocr_error_label.show()
 
     def _on_ocr_failed(self, message: str) -> None:
+        self._pending_ocr = None
         self._finish_ocr_thread()
         self._ocr_text.setEnabled(True)
         self._ocr_text.setPlainText("")

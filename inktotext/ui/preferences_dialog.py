@@ -142,6 +142,16 @@ class PreferencesDialog(QDialog):
         self._ocr_debug.setObjectName("ocr_debug_check")
         self._ocr_debug.setChecked(ocr.debug_save_png)
         ocr_form.addRow(self._ocr_debug)
+        self._ocr_auto_copy = QCheckBox(
+            "Copy recognized text to the clipboard automatically")
+        self._ocr_auto_copy.setObjectName("ocr_auto_copy_check")
+        self._ocr_auto_copy.setChecked(ocr.auto_copy_to_clipboard)
+        ocr_form.addRow(self._ocr_auto_copy)
+        self._ocr_replace = QCheckBox(
+            "Replace the selected handwriting with the recognized text (undoable)")
+        self._ocr_replace.setObjectName("ocr_replace_check")
+        self._ocr_replace.setChecked(ocr.replace_selection_with_text)
+        ocr_form.addRow(self._ocr_replace)
         hint = QLabel("API keys come from the environment only: "
                       "GEMINI_API_KEY / OPENAI_API_KEY. "
                       "INKTOTEXT_OCR_DEBUG_DIR overrides the debug PNG folder.")
@@ -191,5 +201,7 @@ class PreferencesDialog(QDialog):
         o.openai_base_url = self._openai_base_url.text()
         o.timeout_s = self._ocr_timeout.value()
         o.debug_save_png = self._ocr_debug.isChecked()
+        o.auto_copy_to_clipboard = self._ocr_auto_copy.isChecked()
+        o.replace_selection_with_text = self._ocr_replace.isChecked()
         o.validate()
         super().accept()
