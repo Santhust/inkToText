@@ -17,8 +17,14 @@ POINTER_SHAPES = ("dot_circle", "crosshair", "dot", "circle")
 @dataclass
 class StrokeSettings:
     # Pressure -> width mapping (scene units, A4 page). Mouse pressure is 0.5.
+    # These set the curve *shape*; each stroke's own base_width (snapshot of
+    # pen_size at pen-down) sets where on the curve it sits at mid pressure.
     min_width: float = 1.6
     max_width: float = 8.0
+
+    # Pen size for NEW strokes: width in scene units at pressure ~0.5.
+    # 4.8 is the old curve midpoint, so default ink looks unchanged.
+    pen_size: float = 4.8
 
     # Render-time smoothing (never alters stored points).
     render_smoothing: bool = True
@@ -46,7 +52,9 @@ class StrokeSettings:
     # Pressure <= 0 (missing/legacy data) renders at this pressure.
     default_pressure: float = 0.5
 
-    # Pen pointer shape/size (screen pixels).
+    # Pen pointer shape. The cursor ring is sized to the pen's on-screen
+    # footprint (pen_size x zoom, clamped), not a fixed pixel size;
+    # pointer_size_px is retained only for settings compatibility.
     pointer_shape: str = "dot_circle"  # "dot_circle"|"crosshair"|"dot"|"circle"
     pointer_size_px: int = 24
 
@@ -60,6 +68,7 @@ class StrokeSettings:
         """Clamp everything to sane ranges; unknown enums fall back."""
         self.min_width = min(50.0, max(0.1, float(self.min_width)))
         self.max_width = max(self.min_width, min(100.0, float(self.max_width)))
+        self.pen_size = min(20.0, max(0.5, float(self.pen_size)))
         self.flatten_subdivisions = max(1, min(64, int(self.flatten_subdivisions)))
         self.one_euro_min_cutoff = max(0.05, float(self.one_euro_min_cutoff))
         self.one_euro_beta = max(0.0, float(self.one_euro_beta))
@@ -79,7 +88,21 @@ class StrokeSettings:
         else:
             self.pen_color = self.pen_color.lower()
 
-    def width_at(self, pressure: float) -> float:
+    def effective_range(self, base_width: float | None = None) -> tuple[float, float]:
+        """(min, max) widths for a stroke whose mid-pressure width is
+        ``base_width``. The global curve is scaled so its midpoint lands on
+        ``base_width``; None keeps the unscaled curve."""
+        if base_width is None:
+            return self.min_width, self.max_width
+        mid = (self.min_width + self.max_width) / 2.0
+        if mid <= 0:
+            base_width = float(base_width)
+            return base_width, base_width
+        factor = float(base_width) / mid
+        return self.min_width * factor, self.max_width * factor
+
+    def width_at(self, pressure: float, base_width: float | None = None) -> float:
         p = pressure if pressure > 0 else self.default_pressure
         p = min(1.0, max(0.0, p))
-        return self.min_width + (self.max_width - self.min_width) * p
+        lo, hi = self.effective_range(base_width)
+        return lo + (hi - lo) * p

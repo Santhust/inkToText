@@ -11,9 +11,10 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QP
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QColorDialog, QDialog, QDockWidget,
-    QFileDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-    QPlainTextEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
-    QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget,
+    QDoubleSpinBox, QFileDialog, QLabel, QLineEdit, QMainWindow, QMenu,
+    QMessageBox, QPlainTextEdit, QPushButton, QSlider, QSpinBox,
+    QTableWidget, QTableWidgetItem, QTextEdit, QToolBar, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 from inktotext.io.page_io import load_document, save_document
@@ -67,6 +68,7 @@ PEN_COLORS = [
 
 SHORTCUTS = [
     ("P", "Pen tool"),
+    ("[ / ]", "Decrease / increase pen size"),
     ("T", "Text tool (click page to type; Esc / Ctrl+Enter to finish)"),
     ("E", "Eraser tool"),
     ("L", "Lasso tool"),
@@ -153,6 +155,8 @@ class MainWindow(QMainWindow):
         self._redo_action: QAction | None = None
         self._delete_action: QAction | None = None
         self._text_size_spin: QSpinBox | None = None
+        self._pen_size_spin: QDoubleSpinBox | None = None
+        self._pen_size_slider: QSlider | None = None
         self._build_ocr_panel()
         self._build_toolbar()
         self._build_ocr_status()
@@ -330,6 +334,7 @@ class MainWindow(QMainWindow):
                 self._text_size_spin.setValue(int(round(self._settings.text_font_size)))
                 self._text_size_spin.blockSignals(False)
             self._canvas.set_pen_color(self._settings.pen_color)
+            self._sync_pen_size_ui()
             self._save_stroke_settings()
             self._save_ocr_settings()
             self._provider = create_provider(self._ocr_settings)
@@ -407,7 +412,8 @@ class MainWindow(QMainWindow):
         self._save_stroke_settings()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802 (Qt name)
-        """Handle P/T/E/L/H tool keys before the focused widget sees them.
+        """Handle P/T/E/L/H tool keys and [ ] pen-size keys before the
+        focused widget sees them.
 
         Single-letter QAction shortcuts are suppressed whenever the
         focused widget accepts the key (spinbox, toolbar button, a
@@ -419,7 +425,8 @@ class MainWindow(QMainWindow):
         if event.type() != QEvent.Type.KeyPress or event.isAutoRepeat():
             return False
         tool = _TOOL_KEYS.get(event.key())
-        if tool is None:
+        bracket = event.key() in (Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight)
+        if tool is None and not bracket:
             return False
         if event.modifiers() & (Qt.KeyboardModifier.ControlModifier
                                 | Qt.KeyboardModifier.AltModifier
@@ -432,6 +439,15 @@ class MainWindow(QMainWindow):
             return False  # modal dialog / other window: leave its keys alone
         if self._in_text_field():
             return False
+        if bracket:
+            if self._canvas.tool is not Tool.PEN:
+                return False
+            factor = 1.15 if event.key() == Qt.Key.Key_BracketRight else 1.0 / 1.15
+            size = round(min(20.0, max(0.5, self._canvas.pen_size * factor)), 2)
+            self._on_pen_size_changed(size)
+            self.statusBar().showMessage(f"Pen size {size:.1f}", 2000)
+            event.accept()
+            return True
         self._canvas.set_tool(tool)
         action = self._tool_actions.get(tool)
         if action is not None:
@@ -592,6 +608,28 @@ class MainWindow(QMainWindow):
         self._color_button.setMenu(menu)
         self._color_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._toolbar.addWidget(self._color_button)
+        self._toolbar.addWidget(QLabel("Pen size:", self._toolbar))
+        # Slider works in tenths (5..200 == 0.5..20.0 scene units).
+        self._pen_size_slider = QSlider(Qt.Orientation.Horizontal, self._toolbar)
+        self._pen_size_slider.setObjectName("pen_size_slider")
+        self._pen_size_slider.setRange(5, 200)
+        self._pen_size_slider.setFixedWidth(110)
+        self._pen_size_slider.setToolTip(
+            "Pen width for new strokes at mid pressure (scene units); [ ] adjusts")
+        self._pen_size_slider.valueChanged.connect(
+            lambda v: self._on_pen_size_changed(v / 10.0, source="slider"))
+        self._toolbar.addWidget(self._pen_size_slider)
+        self._pen_size_spin = QDoubleSpinBox(self._toolbar)
+        self._pen_size_spin.setObjectName("pen_size_spin")
+        self._pen_size_spin.setRange(0.5, 20.0)
+        self._pen_size_spin.setSingleStep(0.1)
+        self._pen_size_spin.setDecimals(1)
+        self._pen_size_spin.setToolTip(
+            "Pen width for new strokes at mid pressure (scene units); [ ] adjusts")
+        self._pen_size_spin.valueChanged.connect(
+            lambda v: self._on_pen_size_changed(v, source="spin"))
+        self._toolbar.addWidget(self._pen_size_spin)
+        self._sync_pen_size_ui()
         self._toolbar.addWidget(QLabel("Text size:", self._toolbar))
         self._text_size_spin = QSpinBox(self._toolbar)
         self._text_size_spin.setRange(8, 200)
@@ -605,6 +643,24 @@ class MainWindow(QMainWindow):
         self._settings.pen_color = self._canvas.pen_color
         self._save_stroke_settings()
         self._sync_color_ui()
+
+    def _on_pen_size_changed(self, value: float, source: str | None = None) -> None:
+        size = min(20.0, max(0.5, float(value)))
+        self._settings.pen_size = size
+        self._canvas.set_pen_size(size)
+        self._save_stroke_settings()
+        self._sync_pen_size_ui(source=source)
+
+    def _sync_pen_size_ui(self, source: str | None = None) -> None:
+        size = self._canvas.pen_size
+        if self._pen_size_spin is not None and source != "spin":
+            self._pen_size_spin.blockSignals(True)
+            self._pen_size_spin.setValue(size)
+            self._pen_size_spin.blockSignals(False)
+        if self._pen_size_slider is not None and source != "slider":
+            self._pen_size_slider.blockSignals(True)
+            self._pen_size_slider.setValue(int(round(size * 10)))
+            self._pen_size_slider.blockSignals(False)
 
     def _choose_custom_color(self) -> None:
         chosen = QColorDialog.getColor(

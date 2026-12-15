@@ -27,7 +27,8 @@ _NO_PEN = QPen(Qt.PenStyle.NoPen)
 def segment_width(stroke: Stroke, p1: Point, p2: Point,
                   settings: StrokeSettings | None = None) -> float:
     settings = settings or StrokeSettings()
-    return settings.width_at((p1.pressure + p2.pressure) / 2.0)
+    return settings.width_at((p1.pressure + p2.pressure) / 2.0,
+                               stroke.base_width)
 
 
 def _pen(color: QColor, width: float) -> QPen:
@@ -110,8 +111,9 @@ class StrokeItem(QGraphicsItemGroup):
             return
         settings = self._settings
         if settings.render_smoothing:
+            lo, hi = settings.effective_range(stroke.base_width)
             outline = path_builder.outline_polygon(
-                stroke.points, settings.min_width, settings.max_width,
+                stroke.points, lo, hi,
                 subdivisions=settings.flatten_subdivisions,
                 width_factor=factor, default_pressure=settings.default_pressure,
                 epsilon=settings.render_dedupe_distance)

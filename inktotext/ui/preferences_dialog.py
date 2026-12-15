@@ -102,12 +102,10 @@ class PreferencesDialog(QDialog):
         self._pointer_shape = _combo("pointer_shape_combo", _POINTER_LABELS,
                                      settings.pointer_shape)
         pointer_form.addRow("Shape", self._pointer_shape)
-        self._pointer_size = QSpinBox()
-        self._pointer_size.setObjectName("pointer_size_spin")
-        self._pointer_size.setRange(10, 64)
-        self._pointer_size.setSuffix(" px")
-        self._pointer_size.setValue(settings.pointer_size_px)
-        pointer_form.addRow("Size", self._pointer_size)
+        # No size row: the pen ring now matches the stroke's on-screen
+        # footprint (pen size x zoom), so a fixed pixel size would lie.
+        pointer_form.addRow(QLabel(
+            "Ring size follows pen size and zoom automatically."))
 
         # --- typed text -----------------------------------------------------
         text_group = QGroupBox("Typed text")
@@ -184,7 +182,6 @@ class PreferencesDialog(QDialog):
         s.max_width = self._max_width.value()
         s.flatten_subdivisions = self._subdivisions.value()
         s.pointer_shape = self._pointer_shape.currentData()
-        s.pointer_size_px = self._pointer_size.value()
         s.text_font_size = self._text_size.value()
         s.validate()
         o = self._ocr

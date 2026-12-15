@@ -4,11 +4,15 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 
-SCHEMA_VERSION = 2        # single-page files (2 adds typed text blocks)
-DOCUMENT_SCHEMA_VERSION = 3  # multi-page files
+SCHEMA_VERSION = 3        # single-page files (2 adds typed text blocks;
+                          # 3 makes Stroke.base_width the real per-stroke pen size)
+DOCUMENT_SCHEMA_VERSION = 4  # multi-page files
 DEFAULT_PAGE_WIDTH = 2480   # A4 portrait at ~150 DPI (scene units)
 DEFAULT_PAGE_HEIGHT = 3508
 DEFAULT_TEXT_FONT_SIZE = 48.0  # scene units (~12pt at 150 DPI)
+DEFAULT_BASE_WIDTH = 4.8    # scene units at pressure ~0.5 (matches the
+                            # default min/max width curve's midpoint)
+LEGACY_BASE_WIDTH = 4.0     # pre-v3 files always stored this unused default
 
 
 @dataclass(frozen=True)
@@ -34,8 +38,11 @@ class Point:
 class Stroke:
     points: list[Point] = field(default_factory=list)
     color: str = "#111111"
-    base_width: float = 4.0          # scene units at pressure ~0.5
+    base_width: float = DEFAULT_BASE_WIDTH  # scene units at pressure ~0.5
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    def __post_init__(self) -> None:
+        self.base_width = min(100.0, max(0.1, float(self.base_width)))
 
     def to_dict(self) -> dict:
         return {
@@ -46,11 +53,22 @@ class Stroke:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Stroke":
+    def from_dict(cls, data: dict, legacy: bool = False) -> "Stroke":
+        raw = data.get("base_width")
+        if raw is None:
+            base_width = DEFAULT_BASE_WIDTH
+        else:
+            base_width = float(raw)
+            # Pre-v3 files stored 4.0 for every stroke although the renderer
+            # ignored it and drew the 4.8 midpoint width; migrate that exact
+            # legacy default so old ink keeps its on-paper look. (New files
+            # may legitimately choose 4.0, hence the version-gated flag.)
+            if legacy and base_width == LEGACY_BASE_WIDTH:
+                base_width = DEFAULT_BASE_WIDTH
         return cls(
             points=[Point.from_list(p) for p in data.get("points", [])],
             color=data.get("color", "#111111"),
-            base_width=float(data.get("base_width", 4.0)),
+            base_width=base_width,
             id=data.get("id") or uuid.uuid4().hex,
         )
 
@@ -147,11 +165,12 @@ class Page:
         }
 
     @classmethod
-    def from_page_dict(cls, data: dict) -> "Page":
+    def from_page_dict(cls, data: dict, legacy: bool = False) -> "Page":
         return cls(
             width=float(data.get("width", DEFAULT_PAGE_WIDTH)),
             height=float(data.get("height", DEFAULT_PAGE_HEIGHT)),
-            strokes=[Stroke.from_dict(s) for s in data.get("strokes", [])],
+            strokes=[Stroke.from_dict(s, legacy=legacy)
+                     for s in data.get("strokes", [])],
             texts=[TextBlock.from_dict(t) for t in data.get("texts", [])],
         )
 
@@ -160,9 +179,9 @@ class Page:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Page":
-        if data.get("version") not in (1, SCHEMA_VERSION):
+        if data.get("version") not in (1, 2, SCHEMA_VERSION):
             raise ValueError(f"unsupported page version: {data.get('version')!r}")
-        return cls.from_page_dict(data)
+        return cls.from_page_dict(data, legacy=data.get("version") != SCHEMA_VERSION)
 
 
 @dataclass
@@ -206,11 +225,13 @@ class Document:
     @classmethod
     def from_dict(cls, data: dict) -> "Document":
         version = data.get("version")
-        if version in (2, DOCUMENT_SCHEMA_VERSION) and "pages" in data:
+        if version in (2, 3, DOCUMENT_SCHEMA_VERSION) and "pages" in data:
             return cls(
-                pages=[Page.from_page_dict(p) for p in data.get("pages", [])],
+                pages=[Page.from_page_dict(
+                    p, legacy=version != DOCUMENT_SCHEMA_VERSION)
+                    for p in data.get("pages", [])],
                 current_index=int(data.get("current_index", 0)),
             )
-        if version in (1, SCHEMA_VERSION):  # legacy single-page file
+        if version in (1, 2, SCHEMA_VERSION):  # legacy single-page file
             return cls(pages=[Page.from_dict(data)])
         raise ValueError(f"unsupported document version: {version!r}")

@@ -1,7 +1,9 @@
 """Rasterize selected strokes to PNG bytes. Pure: model in, bytes out, no GUI.
 
-Black ink on white, constant stroke width (color/pressure ignored),
-cropped to the strokes' bounding box plus padding (in output pixels).
+Black ink on white, per-stroke constant width from each stroke's
+base_width (color/pressure ignored; ``stroke_width`` is the fallback for a
+stroke with no usable base_width), cropped to the strokes' bounding box
+plus padding (in output pixels).
 """
 from __future__ import annotations
 
@@ -40,11 +42,12 @@ def rasterize_strokes(
 
     width = max(1, round((max_x - min_x) * scale) + 2 * padding)
     height = max(1, round((max_y - min_y) * scale) + 2 * padding)
-    line_w = max(1, round(stroke_width * scale))
 
     image = Image.new("RGB", (width, height), PAPER)
     draw = ImageDraw.Draw(image)
     for stroke in strokes:
+        own = stroke.base_width or stroke_width
+        line_w = max(1, round(own * scale))
         # flatten() yields nothing for a single point; fall back to raw points
         samples = flatten(stroke.points) or stroke.points
         coords = [((s.x - min_x) * scale + padding,

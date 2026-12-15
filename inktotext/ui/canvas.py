@@ -67,6 +67,8 @@ class CanvasView(QGraphicsView):
 
         self._tool = Tool.PEN
         self._pen_color = "#111111"
+        self._pen_size: float = min(20.0, max(0.5, float(self._settings.pen_size)))
+        self._pen_cursor_diameter: int | None = None
         self._expected_cursor: QCursor | None = None
         self._items: dict[str, StrokeItem] = {}
         self._text_items: dict[str, TextItem] = {}
@@ -120,6 +122,32 @@ class CanvasView(QGraphicsView):
                 self._editing_item.block.color = self._pen_color
                 self._editing_item.setDefaultTextColor(parsed)
 
+    @property
+    def pen_size(self) -> float:
+        return self._pen_size
+
+    def set_pen_size(self, size: float) -> None:
+        """Size (scene units at mid pressure) snapshotted into new strokes
+        at pen-down; existing ink keeps the size it was drawn with."""
+        self._pen_size = min(20.0, max(0.5, float(size)))
+        self._settings.pen_size = self._pen_size
+        self._refresh_pen_cursor()
+
+    def _pen_cursor_diameter_px(self) -> int:
+        """Pen ring diameter matching the stroke's on-screen footprint at
+        mid pressure, clamped so the ring stays visible/sane."""
+        scale = self._scale() if self._scale() > 0 else 1.0
+        return min(64, max(10, int(round(self._pen_size * scale))))
+
+    def _refresh_pen_cursor(self, force: bool = False) -> None:
+        if self._tool is not Tool.PEN:
+            return
+        diameter = self._pen_cursor_diameter_px()
+        if force or diameter != self._pen_cursor_diameter:
+            self._pen_cursor_diameter = diameter
+            shape = self._settings.pointer_shape
+            self._apply_cursor(make_pointer_cursor(shape, diameter))
+
     def _apply_cursor(self, cursor: QCursor) -> None:
         self._expected_cursor = cursor
         self.setCursor(cursor)
@@ -158,8 +186,7 @@ class CanvasView(QGraphicsView):
             focused.clearFocus()
         self._tool = tool
         if tool is Tool.PEN:
-            s = self._settings
-            self._apply_cursor(make_pointer_cursor(s.pointer_shape, s.pointer_size_px))
+            self._refresh_pen_cursor(force=True)
         elif tool is Tool.ERASER:
             # Circle sized to the actual eraser brush footprint.
             self._apply_cursor(make_eraser_cursor(int(ERASER_RADIUS_PX * 2)))
@@ -219,6 +246,7 @@ class CanvasView(QGraphicsView):
     def fit_page(self) -> None:
         self.fitInView(self._page_rect(), Qt.AspectRatioMode.KeepAspectRatio)
         self.zoom_changed.emit(self._scale())
+        self._refresh_pen_cursor()
 
     def zoom_to_100_percent(self) -> None:
         """100% zoom: 1 scene unit per view pixel, keeping the current
@@ -227,6 +255,7 @@ class CanvasView(QGraphicsView):
         self.resetTransform()
         self.centerOn(center)
         self.zoom_changed.emit(self._scale())
+        self._refresh_pen_cursor()
 
     def delete_selection(self) -> None:
         strokes = [self._page.get_stroke(sid) for sid in self._selected]
@@ -320,6 +349,7 @@ class CanvasView(QGraphicsView):
     def apply_settings(self) -> None:
         """Preferences dialog accepted: rebuild filter, cursor, and items."""
         self._settings.validate()
+        self._pen_size = min(20.0, max(0.5, float(self._settings.pen_size)))
         self._input_filter = self._make_input_filter()
         self.refresh_cursor()
         for item in self._items.values():
@@ -535,7 +565,7 @@ class CanvasView(QGraphicsView):
         self._resumed_after_barrel = False
         self._last_raw_point = first
         first = self._input_filter.filter(first)  # first point passes through
-        self._building = Stroke(color=self._pen_color)
+        self._building = Stroke(color=self._pen_color, base_width=self._pen_size)
         self._building.points.append(first)
         self._live_item = StrokeItem(self._building, settings=self._settings,
                                     live=True)
@@ -906,6 +936,7 @@ class CanvasView(QGraphicsView):
         if effective != 1.0:
             self.scale(effective, effective)
             self.zoom_changed.emit(new_scale)
+            self._refresh_pen_cursor()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if self._editing_item is not None:

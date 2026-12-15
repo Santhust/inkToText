@@ -22,7 +22,7 @@ python -m pytest -q       # model / lasso / JSON — no display needed
 
 | Tool | Shortcut | Notes |
 |---|---|---|
-| Pen | `P` | Line width follows pen pressure (mouse = mid pressure) |
+| Pen | `P` | Line width follows pen pressure (mouse = mid pressure), scaled by the toolbar **Pen size** (`[` / `]` adjust it, 0.5–20 scene units at mid pressure). Each stroke keeps the size it was drawn with, so a fine pen at 100% zoom stays fine on the page |
 | Text | `T` | Click the page to type there (Enter = new line; `Esc`/`Ctrl+Enter`/click away finishes). Drag an existing box to move it, click it to edit. Uses the pen color + toolbar text size |
 | Eraser | `E` | Removes whole strokes touched. Also: the tablet's eraser end (if your pen has one), or hold the pen's barrel/side button while drawing to erase temporarily (button must be mapped to Right Click in your Wacom settings) |
 | Lasso | `L` | Loop around strokes; those with >50% of points inside get selected |
@@ -34,9 +34,10 @@ python -m pytest -q       # model / lasso / JSON — no display needed
 - **Ctrl+S** saves JSON (multi-page document), **Ctrl+E** exports PNG (2× page size, white background).
 - **Page menu** (`Ctrl+Shift+N`, `PgUp`/`PgDn`): add/delete/switch pages; the toolbar shows `Page x / y`. Undo history is per page. Old single-page JSON files still open.
 - **Pen color:** toolbar swatch button with a fixed writing palette (ink black, midnight blue, royal blue, crimson, bordeaux, forest green, plum, warm brown, slate gray) plus a custom color picker; the last-used color is remembered.
+- **Pen size:** toolbar slider/spinbox (or `[` / `]`); the last-used size is remembered and stamped onto each new stroke. The pen cursor ring matches the stroke's on-screen footprint at the current zoom.
 - **Help → Keyboard Shortcuts** lists all shortcuts.
 - **File → Recent Files** reopens one of the last 5 saved/opened pages (persisted across restarts).
-- **Edit → Preferences (Ctrl+,)** tunes input smoothing (Off / EMA / One Euro + parameters), render smoothing, stroke widths, and the pen pointer shape/size (dot+circle by default; the Eraser tool shows a brush-sized circle). Settings persist across restarts. If handwriting feels laggy ("drag"), try EMA or a higher One Euro `min_cutoff`. `INKTOTEXT_DEBUG=1` enables per-stroke point/spacing logging.
+- **Edit → Preferences (Ctrl+,)** tunes input smoothing (Off / EMA / One Euro + parameters), render smoothing, stroke width curve shape (light/firm pressure limits, scaled per stroke by its pen size), and the pen pointer shape (dot+circle by default; ring size follows the pen footprint, and the Eraser tool shows a brush-sized circle). Settings persist across restarts. If handwriting feels laggy ("drag"), try EMA or a higher One Euro `min_cutoff`. `INKTOTEXT_DEBUG=1` enables per-stroke point/spacing logging.
 - **OCR:** lasso a selection, then **Convert to text** (toolbar, Edit menu, or `Ctrl+T`). The selected strokes are rasterized (black on white, cropped + padding) and sent to the configured provider in a background thread; the result appears in the bottom dock in an editable text box with a Copy button. The status bar shows the active provider/model. Providers (Preferences → OCR):
   - **Gemini** (`google-genai`): needs `GEMINI_API_KEY`. Model: `INKTOTEXT_GEMINI_MODEL` env > Preferences > `gemini-3.5-flash-lite`.
   - **OpenAI-compatible** (`openai` SDK, chat-completions image input): needs `OPENAI_API_KEY`; base URL from `OPENAI_BASE_URL` > Preferences > `https://api.openai.com/v1`; model from `OPENAI_MODEL` > Preferences (no default).
