@@ -79,6 +79,7 @@ class CanvasView(QGraphicsView):
         self._pen_color = "#111111"
         self._pen_size: float = min(20.0, max(0.5, float(self._settings.pen_size)))
         self._pen_cursor_diameter: int | None = None
+        self._pen_cursor_color: str | None = None  # hex; cache key w/ diameter
         self._expected_cursor: QCursor | None = None
         self._items: dict[str, StrokeItem] = {}
         self._text_items: dict[str, TextItem] = {}
@@ -132,6 +133,7 @@ class CanvasView(QGraphicsView):
         parsed = QColor(color)
         if parsed.isValid():
             self._pen_color = parsed.name().lower()
+            self._refresh_pen_cursor()  # recolor ring/dot live (Pen tool)
             if self._editing_item is not None:
                 self._editing_item.block.color = self._pen_color
                 self._editing_item.setDefaultTextColor(parsed)
@@ -157,10 +159,13 @@ class CanvasView(QGraphicsView):
         if self._tool is not Tool.PEN:
             return
         diameter = self._pen_cursor_diameter_px()
-        if force or diameter != self._pen_cursor_diameter:
+        if force or diameter != self._pen_cursor_diameter \
+                or self._pen_color != self._pen_cursor_color:
             self._pen_cursor_diameter = diameter
+            self._pen_cursor_color = self._pen_color
             shape = self._settings.pointer_shape
-            self._apply_cursor(make_pointer_cursor(shape, diameter))
+            self._apply_cursor(make_pointer_cursor(
+                shape, diameter, QColor(self._pen_color)))
 
     def _apply_cursor(self, cursor: QCursor) -> None:
         self._expected_cursor = cursor
