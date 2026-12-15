@@ -58,6 +58,15 @@ def stroke_hit_by_eraser(stroke: Stroke, point: Point, radius: float) -> bool:
     )
 
 
+def point_in_rect_expanded(point: Point, cx: float, cy: float,
+                             half_w: float, half_h: float, radius: float) -> bool:
+    """Eraser hit test for a rect centred at (cx, cy): point within the
+    rect grown by radius (squared-distance to the clamped point)."""
+    dx = max(abs(point.x - cx) - half_w, 0.0)
+    dy = max(abs(point.y - cy) - half_h, 0.0)
+    return dx * dx + dy * dy <= radius * radius
+
+
 def strokes_inside_polygon(
     page: Page, polygon: list[Point], min_fraction: float = 0.5
 ) -> list[Stroke]:

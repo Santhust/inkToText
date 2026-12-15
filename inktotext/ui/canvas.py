@@ -18,12 +18,13 @@ from PySide6.QtWidgets import (
 )
 
 from inktotext.io.png_export import export_png as render_png_to_file
-from inktotext.model.geometry import stroke_hit_by_eraser, strokes_inside_polygon
-from inktotext.model.types import Page, Point, Stroke
-from inktotext.ui.commands import AddStrokeCommand, RemoveStrokesCommand
+from inktotext.model.geometry import point_in_polygon, point_in_rect_expanded, stroke_hit_by_eraser, strokes_inside_polygon
+from inktotext.model.types import Page, Point, Stroke, TextBlock
+from inktotext.ui.commands import AddStrokeCommand, AddTextCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateTextCommand
 from inktotext.ui.cursor import make_eraser_cursor, make_pointer_cursor
 from inktotext.ui.input_filter import EMAFilter2D, OneEuroFilter2D, PassthroughFilter
 from inktotext.ui.stroke_item import StrokeItem
+from inktotext.ui.text_item import TextItem
 from inktotext.ui.tuning import StrokeSettings
 
 logger = logging.getLogger(__name__)
@@ -41,11 +42,13 @@ class Tool(Enum):
     ERASER = "eraser"
     LASSO = "lasso"
     PAN = "pan"
+    TEXT = "text"
 
 
 class CanvasView(QGraphicsView):
     zoom_changed = Signal(float)
-    selection_changed = Signal(int)  # selected stroke count
+    selection_changed = Signal(int)  # selected element (stroke+text) count
+    text_editing_changed = Signal(bool)  # True while a text box is being edited
 
     def __init__(self, undo_stack: QUndoStack, parent=None,
                  settings: StrokeSettings | None = None) -> None:
@@ -66,7 +69,14 @@ class CanvasView(QGraphicsView):
         self._pen_color = "#111111"
         self._expected_cursor: QCursor | None = None
         self._items: dict[str, StrokeItem] = {}
+        self._text_items: dict[str, TextItem] = {}
         self._selected: set[str] = set()
+        self._text_font_size: float = float(self._settings.text_font_size)
+        # typed-text edit/drag state (mutually exclusive with stroke _mode)
+        self._editing_item: TextItem | None = None
+        self._editing_is_new = False
+        self._editing_before: TextBlock | None = None
+        self._text_drag: dict | None = None  # block, item, start, orig, moved, source
 
         # in-progress stroke state (exactly one of these modes is active)
         self._mode: Tool | None = None
@@ -78,6 +88,7 @@ class CanvasView(QGraphicsView):
         self._last_raw_point: Point | None = None
         self._resumed_after_barrel = False
         self._erasing: dict[str, Stroke] | None = None
+        self._erasing_texts: dict[str, TextBlock] = {}
         self._barrel_erasing = False  # erase session started via pen barrel button
         self._lasso_points: list[Point] = []
         self._lasso_item: QGraphicsPolygonItem | None = None
@@ -105,6 +116,9 @@ class CanvasView(QGraphicsView):
         parsed = QColor(color)
         if parsed.isValid():
             self._pen_color = parsed.name().lower()
+            if self._editing_item is not None:
+                self._editing_item.block.color = self._pen_color
+                self._editing_item.setDefaultTextColor(parsed)
 
     def _apply_cursor(self, cursor: QCursor) -> None:
         self._expected_cursor = cursor
@@ -131,6 +145,10 @@ class CanvasView(QGraphicsView):
         super().enterEvent(event)
 
     def set_tool(self, tool: Tool) -> None:
+        # Switching tools finishes any text edit first (no-op when not
+        # editing), so no editor can linger focused under another tool.
+        self._commit_text_edit()
+        self._text_drag = None
         self._tool = tool
         if tool is Tool.PEN:
             s = self._settings
@@ -140,14 +158,50 @@ class CanvasView(QGraphicsView):
             self._apply_cursor(make_eraser_cursor(int(ERASER_RADIUS_PX * 2)))
         elif tool is Tool.LASSO:
             self._apply_cursor(QCursor(Qt.CursorShape.CrossCursor))
+        elif tool is Tool.TEXT:
+            self._apply_cursor(QCursor(Qt.CursorShape.IBeamCursor))
         else:  # PAN
             self._apply_cursor(QCursor(Qt.CursorShape.OpenHandCursor))
+
+    @property
+    def text_font_size(self) -> float:
+        return self._text_font_size
+
+    @property
+    def is_text_editing(self) -> bool:
+        return self._editing_item is not None
+
+    def set_text_font_size(self, size: float, apply_to_selection: bool = True) -> None:
+        size = min(200.0, max(8.0, float(size)))
+        self._text_font_size = size
+        self._settings.text_font_size = size
+        if self._editing_item is not None:
+            self._editing_item.block.font_size = size
+            self._editing_item.sync_from_block()
+            return
+        if not apply_to_selection:
+            return
+        blocks = self.selected_texts()
+        if not blocks:
+            return
+        stack = self._undo_stack
+        stack.beginMacro("Text size")
+        for block in blocks:
+            before = block.copy()
+            block.font_size = size
+            stack.push(UpdateTextCommand(
+                self._page, before, block.copy(), self._on_text_changed))
+        stack.endMacro()
 
     def selected_strokes(self) -> list[Stroke]:
         """Selected strokes in page order (for OCR rasterization)."""
         return [s for s in self._page.strokes if s.id in self._selected]
 
+    def selected_texts(self) -> list[TextBlock]:
+        return [t for t in self._page.texts if t.id in self._selected]
+
     def set_page(self, page: Page) -> None:
+        self._commit_text_edit()
         if self._selected:
             self._selected.clear()
             self.selection_changed.emit(0)
@@ -162,25 +216,45 @@ class CanvasView(QGraphicsView):
     def delete_selection(self) -> None:
         strokes = [self._page.get_stroke(sid) for sid in self._selected]
         strokes = [s for s in strokes if s is not None]
-        if not strokes:
+        texts = [self._page.get_text(tid) for tid in self._selected]
+        texts = [t for t in texts if t is not None]
+        if not strokes and not texts:
             return
         self._selected.clear()
         self.selection_changed.emit(0)
-        self._undo_stack.push(RemoveStrokesCommand(
-            self._page, strokes, self._on_stroke_added, self._on_stroke_removed,
-            "Delete selection"))
+        stack = self._undo_stack
+        commands = []
+        if strokes:
+            commands.append(RemoveStrokesCommand(
+                self._page, strokes, self._on_stroke_added, self._on_stroke_removed,
+                "Delete selection"))
+        if texts:
+            commands.append(RemoveTextsCommand(
+                self._page, texts, self._on_text_added, self._on_text_removed,
+                "Delete selection"))
+        if len(commands) == 1:
+            stack.push(commands[0])
+        else:
+            stack.beginMacro("Delete selection")
+            for cmd in commands:
+                stack.push(cmd)
+            stack.endMacro()
 
     def export_png(self, path: str) -> None:
         was_selected = set(self._selected)
         for sid in was_selected:  # highlights must not leak into the export
             if item := self._items.get(sid):
                 item.set_highlighted(False)
+            if titem := self._text_items.get(sid):
+                titem.set_highlighted(False)
         try:
             render_png_to_file(self._scene, self._page_rect(), path, scale=2.0)
         finally:
             for sid in was_selected:
                 if item := self._items.get(sid):
                     item.set_highlighted(True)
+                if titem := self._text_items.get(sid):
+                    titem.set_highlighted(True)
 
     # ------------------------------------------------------- scene syncing
     def _page_rect(self) -> QRectF:
@@ -189,6 +263,7 @@ class CanvasView(QGraphicsView):
     def _rebuild_scene(self) -> None:
         self._scene.clear()
         self._items.clear()
+        self._text_items.clear()
         rect = QGraphicsRectItem(self._page_rect())
         rect.setBrush(QBrush(QColor("white")))
         pen = QPen(QColor(0x333333))
@@ -198,6 +273,8 @@ class CanvasView(QGraphicsView):
         self._scene.addItem(rect)
         for stroke in self._page.strokes:
             self._on_stroke_added(stroke)
+        for block in self._page.texts:
+            self._on_text_added(block)
 
     # ------------------------------------------------------------- settings
     def _make_input_filter(self):
@@ -251,11 +328,156 @@ class CanvasView(QGraphicsView):
         for sid in self._selected - new_selected:
             if item := self._items.get(sid):
                 item.set_highlighted(False)
+            if titem := self._text_items.get(sid):
+                titem.set_highlighted(False)
         self._selected = set(new_selected)
         for sid in self._selected:
             if item := self._items.get(sid):
                 item.set_highlighted(True)
+            if titem := self._text_items.get(sid):
+                titem.set_highlighted(True)
         self.selection_changed.emit(len(self._selected))
+
+    # ---------------------------------------------------------- typed text
+    def _on_text_added(self, block: TextBlock) -> None:
+        if item := self._text_items.get(block.id):
+            item.sync_from_block()
+            return
+        item = TextItem(block, self._page.width,
+                        highlighted=block.id in self._selected)
+        item.setZValue(1)
+        self._text_items[block.id] = item
+        self._scene.addItem(item)
+
+    def _on_text_removed(self, block: TextBlock) -> None:
+        if item := self._text_items.pop(block.id, None):
+            self._scene.removeItem(item)
+
+    def _on_text_changed(self, block: TextBlock) -> None:
+        if item := self._text_items.get(block.id):
+            item.sync_from_block()
+
+    def _text_at(self, point: Point) -> TextItem | None:
+        for item in reversed(list(self._text_items.values())):
+            rect = item.sceneBoundingRect()
+            if rect.contains(point.x, point.y) or (
+                    rect.width() == 0 and rect.contains(point.x, point.y)):
+                return item
+        return None
+
+    def _begin_text_edit(self, item: TextItem, is_new: bool) -> None:
+        self._editing_item = item
+        self._editing_is_new = is_new
+        self._editing_before = item.block.copy()
+        item.on_focus_lost = self._on_text_focus_lost
+        item.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextEditorInteraction)
+        item.setFocus(Qt.FocusReason.MouseFocusReason)
+        self.text_editing_changed.emit(True)
+
+    def _on_text_focus_lost(self, item: TextItem) -> None:
+        if self._editing_item is item:
+            self._commit_text_edit()
+
+    def _commit_text_edit(self) -> None:
+        item = self._editing_item
+        if item is None:
+            return
+        self._editing_item = None
+        is_new = self._editing_is_new
+        before = self._editing_before
+        self._editing_is_new = False
+        self._editing_before = None
+        item.setTextInteractionFlags(
+            Qt.TextInteractionFlag.NoTextInteraction)
+        if self._scene.focusItem() is item:
+            item.clearFocus()
+        self.text_editing_changed.emit(False)
+        text = item.toPlainText()
+        block = item.block
+        if not text.strip():
+            # Empty box: never enters the document (new) / deletes (existing).
+            if is_new:
+                self._scene.removeItem(item)
+                self._text_items.pop(block.id, None)
+            else:
+                self._selected.discard(block.id)
+                self._undo_stack.push(RemoveTextsCommand(
+                    self._page, [block], self._on_text_added,
+                    self._on_text_removed, "Delete text"))
+            return
+        block.text = text
+        block.x, block.y = item.pos().x(), item.pos().y()
+        if is_new:
+            self._undo_stack.push(AddTextCommand(
+                self._page, block, self._on_text_added, self._on_text_removed))
+        elif before is not None and (
+                before.text != block.text or before.x != block.x
+                or before.y != block.y or before.color != block.color
+                or before.font_size != block.font_size):
+            self._undo_stack.push(UpdateTextCommand(
+                self._page, before, block.copy(), self._on_text_changed))
+        item.sync_from_block()
+        self.selection_changed.emit(len(self._selected))
+
+    def _text_press(self, point: Point, source: str) -> bool:
+        """Text-tool press. Returns True if handled."""
+        if self._editing_item is not None:
+            if self._editing_item.sceneBoundingRect().contains(point.x, point.y):
+                return False  # let the editor place the caret (super())
+            self._commit_text_edit()
+        item = self._text_at(point)
+        if item is not None:
+            self._text_drag = {
+                "item": item, "source": source,
+                "start": point, "ox": item.block.x, "oy": item.block.y,
+                "moved": False,
+            }
+            return True
+        # Empty area: create a block and start typing immediately.
+        block = TextBlock(x=point.x, y=point.y, text="",
+                          color=self._pen_color,
+                          font_size=self._text_font_size)
+        item = self._text_items.get(block.id) or TextItem(block, self._page.width)
+        item.setZValue(1)
+        self._text_items[block.id] = item
+        if item.scene() is None:
+            self._scene.addItem(item)
+        self._apply_selection(self._selected - {block.id})
+        self._begin_text_edit(item, is_new=True)
+        return True
+
+    def _text_move(self, point: Point) -> bool:
+        drag = self._text_drag
+        if drag is None:
+            return False
+        dx = point.x - drag["start"].x
+        dy = point.y - drag["start"].y
+        if not drag["moved"] and dx * dx + dy * dy < 16.0:
+            return True
+        drag["moved"] = True
+        item: TextItem = drag["item"]
+        item.setPos(drag["ox"] + dx, drag["oy"] + dy)
+        return True
+
+    def _text_release(self, point: Point) -> bool:
+        drag = self._text_drag
+        if drag is None:
+            return False
+        self._text_drag = None
+        item: TextItem = drag["item"]
+        if drag["moved"]:
+            before = item.block.copy()
+            before.x, before.y = drag["ox"], drag["oy"]
+            item.block.x, item.block.y = item.pos().x(), item.pos().y()
+            after = item.block.copy()
+            if (before.x, before.y) != (after.x, after.y):
+                self._undo_stack.push(UpdateTextCommand(
+                    self._page, before, after, self._on_text_changed))
+                item.sync_from_block()
+        else:
+            self._begin_text_edit(item, is_new=False)
+        return True
 
     # ---------------------------------------------------------------- input
     def _scale(self) -> float:
@@ -306,9 +528,11 @@ class CanvasView(QGraphicsView):
         self._live_item.append_point(first)
 
     def _begin_erase(self, point: Point, via_barrel: bool = False) -> None:
+        self._commit_text_edit()
         self._mode = Tool.ERASER
         self._barrel_erasing = via_barrel
         self._erasing = {}
+        self._erasing_texts = {}
         self._erase_at(point)
 
     def _discard_building(self) -> None:
@@ -317,14 +541,35 @@ class CanvasView(QGraphicsView):
         self._building = self._live_item = None
 
     def _commit_erase(self) -> None:
-        if self._erasing:
-            touched = list(self._erasing.values())
-            logger.debug("erase commit: touched=%d via_barrel=%s source=%s",
-                         len(touched), self._barrel_erasing, self._input_source)
-            self._erasing = None
-            self._undo_stack.push(RemoveStrokesCommand(
-                self._page, touched, self._on_stroke_added, self._on_stroke_removed,
-                "Erase strokes"))
+        touched = list((self._erasing or {}).values())
+        touched_texts = list(self._erasing_texts.values())
+        self._erasing = None
+        self._erasing_texts = {}
+        if touched or touched_texts:
+            logger.debug("erase commit: touched=%d texts=%d via_barrel=%s source=%s",
+                         len(touched), len(touched_texts),
+                         self._barrel_erasing, self._input_source)
+            commands = []
+            if touched:
+                commands.append(RemoveStrokesCommand(
+                    self._page, touched, self._on_stroke_added,
+                    self._on_stroke_removed, "Erase strokes"))
+            if touched_texts:
+                for block in touched_texts:
+                    self._selected.discard(block.id)
+                commands.append(RemoveTextsCommand(
+                    self._page, touched_texts, self._on_text_added,
+                    self._on_text_removed, "Erase text"))
+            if len(commands) == 1:
+                self._undo_stack.push(commands[0])
+            else:
+                stack = self._undo_stack
+                stack.beginMacro("Erase")
+                for cmd in commands:
+                    stack.push(cmd)
+                stack.endMacro()
+            if touched_texts:
+                self.selection_changed.emit(len(self._selected))
         self._barrel_erasing = False
 
     def _begin(self, mode: Tool, source: str, first: Point,
@@ -421,16 +666,26 @@ class CanvasView(QGraphicsView):
         elif self._mode is Tool.LASSO:
             self._remove_lasso_item()
             selected = {s.id for s in strokes_inside_polygon(self._page, self._lasso_points)}
+            for block in self._page.texts:
+                item = self._text_items.get(block.id)
+                if item is None:
+                    continue
+                center = item.sceneBoundingRect().center()
+                if point_in_polygon(Point(center.x(), center.y()), self._lasso_points):
+                    selected.add(block.id)
             self._lasso_points = []
             self._apply_selection(selected)
         self._mode, self._input_source = None, None
 
     def _cancel_in_progress(self) -> None:
+        self._commit_text_edit()
+        self._text_drag = None
         if self._live_item is not None:
             self._scene.removeItem(self._live_item)
         self._remove_lasso_item()
         self._building = self._live_item = None
         self._erasing = None
+        self._erasing_texts = {}
         self._barrel_erasing = False
         self._resumed_after_barrel = False
         self._last_raw_point = None
@@ -458,6 +713,18 @@ class CanvasView(QGraphicsView):
             if stroke_hit_by_eraser(stroke, point, radius):
                 self._erasing[stroke.id] = stroke
                 self._on_stroke_removed(stroke)  # visual only; page updated on commit
+        for block in list(self._page.texts):
+            if block.id in self._erasing_texts:
+                continue
+            item = self._text_items.get(block.id)
+            if item is None:
+                continue
+            rect = item.sceneBoundingRect()
+            if point_in_rect_expanded(point, rect.center().x(), rect.center().y(),
+                                      rect.width() / 2.0, rect.height() / 2.0,
+                                      radius):
+                self._erasing_texts[block.id] = block
+                self._on_text_removed(block)  # visual only; committed on release
 
     # -- panning ------------------------------------------------------------
     def _begin_pan(self, view_pos: QPointF) -> None:
@@ -518,6 +785,8 @@ class CanvasView(QGraphicsView):
         if event.type() == event.Type.TabletPress and self._mode is None and not self._panning:
             if self._tool is Tool.PAN:
                 self._begin_pan(event.position())
+            elif self._effective_tool(eraser_tip, barrel_held) is Tool.TEXT:
+                self._text_press(point, "tablet")
             elif (mode := self._effective_tool(eraser_tip, barrel_held)) is not None:
                 # Barrel sessions auto-resume pen drawing on release only when
                 # the Pen tool is the active toolbar tool.
@@ -527,6 +796,8 @@ class CanvasView(QGraphicsView):
             # A TabletPress while a stroke is active is a barrel-button press.
             if self._panning:
                 self._continue_pan(event.position())
+            elif self._text_drag is not None and self._text_drag["source"] == "tablet":
+                self._text_move(point)
             elif self._mode is not None and self._input_source == "tablet":
                 self._continue_tablet(point, barrel_held, eraser_tip)
             elif self._mode is None:
@@ -534,6 +805,8 @@ class CanvasView(QGraphicsView):
         elif event.type() == event.Type.TabletRelease:
             if self._panning:
                 self._end_pan()
+            elif self._text_drag is not None and self._text_drag["source"] == "tablet":
+                self._text_release(point)
             elif self._mode is not None and self._input_source == "tablet":
                 self._finish()
 
@@ -563,17 +836,27 @@ class CanvasView(QGraphicsView):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
-        if self._tool is Tool.PAN:
+        if self._tool is Tool.PAN and not self.is_text_editing:
             self._begin_pan(event.position())
             event.accept()
             return
         point = self._to_point(event.position(), MOUSE_PRESSURE, int(event.timestamp()))
+        if self._tool is Tool.TEXT:
+            if not self._text_press(point, "mouse"):
+                super().mousePressEvent(event)  # caret placement in editor
+            else:
+                event.accept()
+            return
         self._begin(self._tool, "mouse", point)
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._panning:
             self._continue_pan(event.position())
+            event.accept()
+        elif self._text_drag is not None and self._text_drag["source"] == "mouse":
+            self._text_move(self._to_point(
+                event.position(), MOUSE_PRESSURE, int(event.timestamp())))
             event.accept()
         elif self._mode is not None and self._input_source == "mouse":
             self._continue(self._to_point(
@@ -586,6 +869,10 @@ class CanvasView(QGraphicsView):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._panning:
             self._end_pan()
+            event.accept()
+        elif self._text_drag is not None and self._text_drag["source"] == "mouse":
+            self._text_release(self._to_point(
+                event.position(), MOUSE_PRESSURE, int(event.timestamp())))
             event.accept()
         elif self._mode is not None and self._input_source == "mouse":
             self._finish()
@@ -606,6 +893,20 @@ class CanvasView(QGraphicsView):
             self.zoom_changed.emit(new_scale)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._editing_item is not None:
+            if event.key() in (Qt.Key.Key_Escape,):
+                self._commit_text_edit()
+                event.accept()
+                return
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) \
+                    and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self._commit_text_edit()
+                event.accept()
+                return
+            # Focused text item normally consumes keys first; if the view
+            # sees them anyway, forward so typing still works.
+            super().keyPressEvent(event)
+            return
         if event.key() == Qt.Key.Key_Space:
             self._space_down = True
             event.accept()

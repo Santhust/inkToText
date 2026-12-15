@@ -23,13 +23,14 @@ python -m pytest -q       # model / lasso / JSON — no display needed
 | Tool | Shortcut | Notes |
 |---|---|---|
 | Pen | `P` | Line width follows pen pressure (mouse = mid pressure) |
+| Text | `T` | Click the page to type there (Enter = new line; `Esc`/`Ctrl+Enter`/click away finishes). Drag an existing box to move it, click it to edit. Uses the pen color + toolbar text size |
 | Eraser | `E` | Removes whole strokes touched. Also: the tablet's eraser end (if your pen has one), or hold the pen's barrel/side button while drawing to erase temporarily (button must be mapped to Right Click in your Wacom settings) |
 | Lasso | `L` | Loop around strokes; those with >50% of points inside get selected |
 | Pan | `H` | Or middle-drag, or hold Space and drag, in any tool |
 
 - **Ctrl+wheel** zooms at the cursor. **Ctrl+0** fits the page.
 - **Ctrl+Z / Ctrl+Y** undo/redo (add stroke, erase, delete selection).
-- **Del** deletes the lasso selection.
+- **Del** deletes the lasso selection (strokes and typed text boxes). Typed text is saved with the page, exported in PNG, removed by the eraser, and moved/edited with the Text tool; it is skipped by OCR.
 - **Ctrl+S** saves JSON (multi-page document), **Ctrl+E** exports PNG (2× page size, white background).
 - **Page menu** (`Ctrl+Shift+N`, `PgUp`/`PgDn`): add/delete/switch pages; the toolbar shows `Page x / y`. Undo history is per page. Old single-page JSON files still open.
 - **Pen color:** toolbar swatch button with a fixed writing palette (ink black, midnight blue, royal blue, crimson, bordeaux, forest green, plum, warm brown, slate gray) plus a custom color picker; the last-used color is remembered.

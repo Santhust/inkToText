@@ -11,7 +11,7 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QP
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import (
     QApplication, QColorDialog, QDialog, QDockWidget, QFileDialog, QLabel,
-    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
     QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -36,6 +36,7 @@ MAX_RECENT_FILES = 5
 
 _TOOL_ACTIONS = [
     ("Pen", Tool.PEN, "P"),
+    ("Text", Tool.TEXT, "T"),
     ("Eraser", Tool.ERASER, "E"),
     ("Lasso", Tool.LASSO, "L"),
     ("Pan", Tool.PAN, "H"),
@@ -56,6 +57,7 @@ PEN_COLORS = [
 
 SHORTCUTS = [
     ("P", "Pen tool"),
+    ("T", "Text tool (click page to type; Esc / Ctrl+Enter to finish)"),
     ("E", "Eraser tool"),
     ("L", "Lasso tool"),
     ("H", "Pan tool"),
@@ -136,10 +138,15 @@ class MainWindow(QMainWindow):
         self._ocr_thread: QThread | None = None
         self._ocr_worker: OCRWorker | None = None
         self._ocr_status_label: QLabel | None = None
+        self._undo_action: QAction | None = None
+        self._redo_action: QAction | None = None
+        self._delete_action: QAction | None = None
+        self._text_size_spin: QSpinBox | None = None
         self._build_ocr_panel()
         self._build_toolbar()
         self._build_ocr_status()
         self._canvas.selection_changed.connect(self._on_selection_changed)
+        self._canvas.text_editing_changed.connect(self._on_text_editing_changed)
         self._build_menus()
         self._update_page_ui()
         self._sync_color_ui()
@@ -193,15 +200,18 @@ class MainWindow(QMainWindow):
         undo_action = self._undo_stack.createUndoAction(self)
         undo_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Undo))
         edit_menu.addAction(undo_action)
+        self._undo_action = undo_action
         redo_action = self._undo_stack.createRedoAction(self)
         redo_action.setShortcuts([
             QKeySequence(QKeySequence.StandardKey.Redo),
             QKeySequence("Ctrl+Shift+Z"),
         ])
         edit_menu.addAction(redo_action)
+        self._redo_action = redo_action
         edit_menu.addSeparator()
-        edit_menu.addAction(self._action(
-            "Delete selection", "Del", self._canvas.delete_selection))
+        self._delete_action = self._action(
+            "Delete selection", "Del", self._canvas.delete_selection)
+        edit_menu.addAction(self._delete_action)
         if self._ocr_action is not None:
             edit_menu.addAction(self._ocr_action)
         edit_menu.addSeparator()
@@ -292,6 +302,12 @@ class MainWindow(QMainWindow):
         dialog = PreferencesDialog(self._settings, self._ocr_settings, self)
         if dialog.exec():  # nonzero == Accepted
             self._canvas.apply_settings()
+            self._canvas.set_text_font_size(
+                self._settings.text_font_size, apply_to_selection=False)
+            if self._text_size_spin is not None:
+                self._text_size_spin.blockSignals(True)
+                self._text_size_spin.setValue(int(round(self._settings.text_font_size)))
+                self._text_size_spin.blockSignals(False)
             self._canvas.set_pen_color(self._settings.pen_color)
             self._save_stroke_settings()
             self._save_ocr_settings()
@@ -364,9 +380,31 @@ class MainWindow(QMainWindow):
         self._ocr_status_label.setToolTip(
             f"OCR provider: {p.name}, model: {model}{suffix}")
 
+    def _on_text_size_changed(self, value: int) -> None:
+        self._settings.text_font_size = float(value)
+        self._canvas.set_text_font_size(float(value))
+        self._save_stroke_settings()
+
+    def _on_text_editing_changed(self, editing: bool) -> None:
+        # While typing, single-letter tool shortcuts and doc undo/redo must
+        # not steal keystrokes from the text box.
+        for action in self._tool_actions.values():
+            action.setEnabled(not editing)
+        for action in (self._undo_action, self._redo_action, self._delete_action):
+            if action is not None:
+                action.setEnabled(not editing)
+        if not editing and self._text_size_spin is not None:
+            size = int(round(self._canvas.text_font_size))
+            if self._text_size_spin.value() != size:
+                self._text_size_spin.blockSignals(True)
+                self._text_size_spin.setValue(size)
+                self._text_size_spin.blockSignals(False)
+
     def _on_selection_changed(self, count: int) -> None:
         if self._ocr_action is not None:
-            self._ocr_action.setEnabled(count > 0 and self._ocr_thread is None)
+            # OCR needs ink; a text-only selection is already text.
+            has_ink = bool(self._canvas.selected_strokes())
+            self._ocr_action.setEnabled(has_ink and self._ocr_thread is None)
 
     def _convert_selection(self) -> None:
         if self._ocr_thread is not None:
@@ -490,6 +528,13 @@ class MainWindow(QMainWindow):
         self._color_button.setMenu(menu)
         self._color_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._toolbar.addWidget(self._color_button)
+        self._toolbar.addWidget(QLabel("Text size:", self._toolbar))
+        self._text_size_spin = QSpinBox(self._toolbar)
+        self._text_size_spin.setRange(8, 200)
+        self._text_size_spin.setValue(int(round(self._settings.text_font_size)))
+        self._text_size_spin.setToolTip("Font size for typed text (scene units)")
+        self._text_size_spin.valueChanged.connect(self._on_text_size_changed)
+        self._toolbar.addWidget(self._text_size_spin)
 
     def _set_pen_color(self, hex_color: str) -> None:
         self._canvas.set_pen_color(hex_color)
@@ -554,11 +599,11 @@ class MainWindow(QMainWindow):
         doc = self._document
         if len(doc.pages) <= 1:
             return
-        strokes = len(doc.current_page.strokes)
+        strokes = doc.current_page.element_count()
         if strokes:
             answer = QMessageBox.question(
                 self, "Delete page",
-                f"Delete this page? It contains {strokes} stroke(s).",
+                f"Delete this page? It contains {strokes} element(s).",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:

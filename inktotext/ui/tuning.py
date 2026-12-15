@@ -53,6 +53,9 @@ class StrokeSettings:
     # Last-used pen color (hex), applied to new strokes.
     pen_color: str = "#111111"
 
+    # Default font size for new typed text blocks (scene units).
+    text_font_size: float = 48.0
+
     def validate(self) -> None:
         """Clamp everything to sane ranges; unknown enums fall back."""
         self.min_width = min(50.0, max(0.1, float(self.min_width)))
@@ -66,6 +69,7 @@ class StrokeSettings:
         self.render_dedupe_distance = max(0.0, float(self.render_dedupe_distance))
         self.default_pressure = min(1.0, max(0.0, float(self.default_pressure)))
         self.pointer_size_px = max(10, min(64, int(self.pointer_size_px)))
+        self.text_font_size = min(200.0, max(8.0, float(self.text_font_size)))
         if self.input_filter_kind not in FILTER_KINDS:
             self.input_filter_kind = "one_euro"
         if self.pointer_shape not in POINTER_SHAPES:

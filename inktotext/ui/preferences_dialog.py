@@ -109,6 +109,13 @@ class PreferencesDialog(QDialog):
         self._pointer_size.setValue(settings.pointer_size_px)
         pointer_form.addRow("Size", self._pointer_size)
 
+        # --- typed text -----------------------------------------------------
+        text_group = QGroupBox("Typed text")
+        text_form = QFormLayout(text_group)
+        self._text_size = _double("text_size_spin", settings.text_font_size,
+                                  8.0, 200.0, 1.0, 0)
+        text_form.addRow("Default font size (new text boxes)", self._text_size)
+
         # --- OCR ----------------------------------------------------------
         ocr = self._ocr
         ocr_group = QGroupBox("OCR (Convert to text)")
@@ -152,6 +159,7 @@ class PreferencesDialog(QDialog):
         layout.addWidget(input_group)
         layout.addWidget(render_group)
         layout.addWidget(pointer_group)
+        layout.addWidget(text_group)
         layout.addWidget(ocr_group)
         layout.addWidget(buttons)
         self._sync_param_states()
@@ -177,6 +185,7 @@ class PreferencesDialog(QDialog):
         s.flatten_subdivisions = self._subdivisions.value()
         s.pointer_shape = self._pointer_shape.currentData()
         s.pointer_size_px = self._pointer_size.value()
+        s.text_font_size = self._text_size.value()
         s.validate()
         o = self._ocr
         o.provider = self._ocr_provider.currentData()

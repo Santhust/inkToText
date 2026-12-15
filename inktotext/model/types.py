@@ -4,10 +4,11 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 
-SCHEMA_VERSION = 1        # single-page files
-DOCUMENT_SCHEMA_VERSION = 2  # multi-page files
+SCHEMA_VERSION = 2        # single-page files (2 adds typed text blocks)
+DOCUMENT_SCHEMA_VERSION = 3  # multi-page files
 DEFAULT_PAGE_WIDTH = 2480   # A4 portrait at ~150 DPI (scene units)
 DEFAULT_PAGE_HEIGHT = 3508
+DEFAULT_TEXT_FONT_SIZE = 48.0  # scene units (~12pt at 150 DPI)
 
 
 @dataclass(frozen=True)
@@ -55,10 +56,55 @@ class Stroke:
 
 
 @dataclass
+class TextBlock:
+    """A typed text box placed on the page. x/y is its top-left origin in
+    scene units; width/height are derived at render time (font metrics live
+    in the UI layer, so the model stores no size)."""
+    x: float = 0.0
+    y: float = 0.0
+    text: str = ""
+    color: str = "#111111"
+    font_size: float = DEFAULT_TEXT_FONT_SIZE
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "font_size",
+                           min(500.0, max(1.0, float(self.font_size))))
+        object.__setattr__(self, "x", float(self.x))
+        object.__setattr__(self, "y", float(self.y))
+
+    def copy(self) -> "TextBlock":
+        return TextBlock(x=self.x, y=self.y, text=self.text, color=self.color,
+                         font_size=self.font_size, id=self.id)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "x": self.x,
+            "y": self.y,
+            "text": self.text,
+            "color": self.color,
+            "font_size": self.font_size,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TextBlock":
+        return cls(
+            x=float(data.get("x", 0.0)),
+            y=float(data.get("y", 0.0)),
+            text=str(data.get("text", "")),
+            color=data.get("color", "#111111"),
+            font_size=float(data.get("font_size", DEFAULT_TEXT_FONT_SIZE)),
+            id=data.get("id") or uuid.uuid4().hex,
+        )
+
+
+@dataclass
 class Page:
     width: float = DEFAULT_PAGE_WIDTH
     height: float = DEFAULT_PAGE_HEIGHT
     strokes: list[Stroke] = field(default_factory=list)
+    texts: list[TextBlock] = field(default_factory=list)
 
     # --- mutation (called by undo commands, which own undo/redo) ---
     def add_stroke(self, stroke: Stroke) -> None:
@@ -74,6 +120,22 @@ class Page:
     def get_stroke(self, stroke_id: str) -> Stroke | None:
         return next((s for s in self.strokes if s.id == stroke_id), None)
 
+    def add_text(self, block: TextBlock) -> None:
+        if not any(t.id == block.id for t in self.texts):
+            self.texts.append(block)
+
+    def remove_text(self, text_id: str) -> TextBlock | None:
+        for i, block in enumerate(self.texts):
+            if block.id == text_id:
+                return self.texts.pop(i)
+        return None
+
+    def get_text(self, text_id: str) -> TextBlock | None:
+        return next((t for t in self.texts if t.id == text_id), None)
+
+    def element_count(self) -> int:
+        return len(self.strokes) + len(self.texts)
+
     # --- serialization ---
     def to_page_dict(self) -> dict:
         """Page content without a schema version (embedded in documents)."""
@@ -81,6 +143,7 @@ class Page:
             "width": self.width,
             "height": self.height,
             "strokes": [s.to_dict() for s in self.strokes],
+            "texts": [t.to_dict() for t in self.texts],
         }
 
     @classmethod
@@ -89,6 +152,7 @@ class Page:
             width=float(data.get("width", DEFAULT_PAGE_WIDTH)),
             height=float(data.get("height", DEFAULT_PAGE_HEIGHT)),
             strokes=[Stroke.from_dict(s) for s in data.get("strokes", [])],
+            texts=[TextBlock.from_dict(t) for t in data.get("texts", [])],
         )
 
     def to_dict(self) -> dict:
@@ -96,7 +160,7 @@ class Page:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Page":
-        if data.get("version") != SCHEMA_VERSION:
+        if data.get("version") not in (1, SCHEMA_VERSION):
             raise ValueError(f"unsupported page version: {data.get('version')!r}")
         return cls.from_page_dict(data)
 
@@ -142,11 +206,11 @@ class Document:
     @classmethod
     def from_dict(cls, data: dict) -> "Document":
         version = data.get("version")
-        if version == DOCUMENT_SCHEMA_VERSION:
+        if version in (2, DOCUMENT_SCHEMA_VERSION) and "pages" in data:
             return cls(
                 pages=[Page.from_page_dict(p) for p in data.get("pages", [])],
                 current_index=int(data.get("current_index", 0)),
             )
-        if version == SCHEMA_VERSION:  # legacy single-page file
+        if version in (1, SCHEMA_VERSION):  # legacy single-page file
             return cls(pages=[Page.from_dict(data)])
         raise ValueError(f"unsupported document version: {version!r}")
