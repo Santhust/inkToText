@@ -13,6 +13,27 @@ FILTER_KINDS = ("off", "ema", "one_euro")
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 POINTER_SHAPES = ("dot_circle", "crosshair", "dot", "circle")
 
+PEN_RING_MIN_PX = 10
+PEN_RING_MAX_PX = 64
+
+
+def pen_ring_diameter_px(pen_size: float, scale: float) -> int:
+    """Ring diameter for the pen cursor, in screen pixels.
+
+    Deliberately exaggerated relative to the true on-screen footprint
+    (``pen_size * scale``): at fit-to-window zoom (~0.2) the real
+    footprint is 1-4px for every usable pen size, which clamped to a
+    fixed floor and made the ring look unresponsive. The factor of 2
+    makes size changes obvious at any zoom; below 100% zoom the ring
+    holds its 100% size (``max(scale, 1.0)``) instead of shrinking
+    invisibly, and above 100% it keeps growing with zoom, capped.
+    The 16px base keeps even the thinnest pens comfortably visible:
+    thickness 1 draws an 18px ring (what thickness 5 drew before the
+    base was raised).
+    """
+    diameter = round(16 + 2.0 * pen_size * max(scale, 1.0))
+    return min(PEN_RING_MAX_PX, max(PEN_RING_MIN_PX, diameter))
+
 
 @dataclass
 class StrokeSettings:
@@ -52,8 +73,8 @@ class StrokeSettings:
     # Pressure <= 0 (missing/legacy data) renders at this pressure.
     default_pressure: float = 0.5
 
-    # Pen pointer shape. The cursor ring is sized to the pen's on-screen
-    # footprint (pen_size x zoom, clamped), not a fixed pixel size;
+    # Pen pointer shape. The cursor ring tracks pen size (exaggerated,
+    # see pen_ring_diameter_px above), not a fixed pixel size;
     # pointer_size_px is retained only for settings compatibility.
     pointer_shape: str = "dot_circle"  # "dot_circle"|"crosshair"|"dot"|"circle"
     pointer_size_px: int = 24

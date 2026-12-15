@@ -1,13 +1,21 @@
 """Custom pen cursors: a center dot inside a circle (and shape variants).
 
 Drawn dark-on-white with a white halo so the pointer stays visible both
-over the blank page and over black ink. Screen-space pixmaps; the size is
-in device-independent pixels and does not change with zoom.
+over the blank page and over black ink. Screen-space pixmaps.
 """
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
+
+# The ring-diameter mapping itself is pure/text-only-testable, so it
+# lives in tuning.py; re-exported here for cursor callers.
+from inktotext.ui.tuning import (PEN_RING_MAX_PX, PEN_RING_MIN_PX,
+                                 pen_ring_diameter_px)
+
+__all__ = ["PEN_RING_MAX_PX", "PEN_RING_MIN_PX", "make_eraser_cursor",
+           "make_pointer_cursor", "make_pointer_pixmap",
+           "pen_ring_diameter_px"]
 
 _DARK = QColor(0x1A1A1A)
 _HALO = QColor(0xFFFFFF)

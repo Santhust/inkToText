@@ -27,7 +27,7 @@ from inktotext.ui.cursor import make_eraser_cursor, make_pointer_cursor
 from inktotext.ui.input_filter import EMAFilter2D, OneEuroFilter2D, PassthroughFilter
 from inktotext.ui.stroke_item import StrokeItem
 from inktotext.ui.text_item import TextItem
-from inktotext.ui.tuning import StrokeSettings
+from inktotext.ui.tuning import StrokeSettings, pen_ring_diameter_px
 
 logger = logging.getLogger(__name__)
 if os.environ.get("INKTOTEXT_DEBUG") and not logging.getLogger().handlers:
@@ -146,10 +146,10 @@ class CanvasView(QGraphicsView):
         self._refresh_pen_cursor()
 
     def _pen_cursor_diameter_px(self) -> int:
-        """Pen ring diameter matching the stroke's on-screen footprint at
-        mid pressure, clamped so the ring stays visible/sane."""
+        """Pen ring diameter (screen px) from the pure helper in tuning.py:
+        exaggerated so pen-size changes stay visible at fit zoom."""
         scale = self._scale() if self._scale() > 0 else 1.0
-        return min(64, max(10, int(round(self._pen_size * scale))))
+        return pen_ring_diameter_px(self._pen_size, scale)
 
     def _refresh_pen_cursor(self, force: bool = False) -> None:
         if self._tool is not Tool.PEN:
