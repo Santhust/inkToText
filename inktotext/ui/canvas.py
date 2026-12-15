@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+from contextlib import contextmanager
 import os
 import time
 from enum import Enum
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QGraphicsScene, QGraphicsView,
 )
 
+from inktotext.io.pdf_export import export_pdf as render_pdf_to_file
 from inktotext.io.png_export import export_png as render_png_to_file
 from inktotext.model.geometry import point_in_polygon, point_in_rect_expanded, points_bounds, rotate_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
 from inktotext.model.types import Page, Point, Stroke, TextBlock
@@ -322,7 +324,9 @@ class CanvasView(QGraphicsView):
         self._apply_selection({block.id})
         return True
 
-    def export_png(self, path: str) -> None:
+    @contextmanager
+    def _without_selection_chrome(self):
+        """Hide selection highlights/overlay for the duration of an export."""
         was_selected = set(self._selected)
         for sid in was_selected:  # highlights must not leak into the export
             if item := self._items.get(sid):
@@ -334,7 +338,7 @@ class CanvasView(QGraphicsView):
         for item in overlay:  # selection chrome must not leak into export
             item.setVisible(False)
         try:
-            render_png_to_file(self._scene, self._page_rect(), path, scale=2.0)
+            yield
         finally:
             for item in overlay:
                 item.setVisible(True)
@@ -343,6 +347,41 @@ class CanvasView(QGraphicsView):
                     item.set_highlighted(True)
                 if titem := self._text_items.get(sid):
                     titem.set_highlighted(True)
+
+    def export_png(self, path: str) -> None:
+        with self._without_selection_chrome():
+            render_png_to_file(self._scene, self._page_rect(), path, scale=2.0)
+
+    def export_pdf_current(self, path: str) -> None:
+        """Vector PDF of the page currently on screen (live scene)."""
+        with self._without_selection_chrome():
+            render_pdf_to_file([(self._scene, self._page_rect())], path)
+
+    def export_pdf_all(self, pages, path: str) -> None:
+        """Vector PDF with one page per model Page, in document order.
+
+        Builds a throwaway scene per page so the live canvas, selection
+        and undo stack are untouched (no cycling through set_page()).
+        Single-page size comes from each page's own rect.
+        """
+        scenes: list[tuple[QGraphicsScene, QRectF]] = []
+        for page in pages:
+            scene = QGraphicsScene()
+            rect = QRectF(0, 0, page.width, page.height)
+            bg = QGraphicsRectItem(rect)
+            bg.setBrush(QBrush(QColor("white")))
+            bg.setPen(QPen(Qt.PenStyle.NoPen))
+            bg.setZValue(-1)
+            scene.addItem(bg)
+            for stroke in page.strokes:
+                scene.addItem(StrokeItem(stroke, highlighted=False,
+                                         settings=self._settings))
+            for block in page.texts:
+                item = TextItem(block, page.width, highlighted=False)
+                item.setZValue(1)
+                scene.addItem(item)
+            scenes.append((scene, rect))
+        render_pdf_to_file(scenes, path)
 
     # ------------------------------------------------------- scene syncing
     def _page_rect(self) -> QRectF:

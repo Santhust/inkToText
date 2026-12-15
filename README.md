@@ -30,8 +30,8 @@ python -m pytest -q       # model / lasso / JSON — no display needed
 
 - **Ctrl+wheel** zooms at the cursor. **Ctrl+0** fits the page, **Ctrl+1** zooms to 100%. Plain wheel pans up/down; **Shift+wheel** pans left/right.
 - **Ctrl+Z / Ctrl+Y** undo/redo (add stroke, erase, delete selection).
-- **Del** deletes the lasso selection (strokes and typed text boxes). Typed text is saved with the page, exported in PNG, removed by the eraser, and moved/edited with the Text tool; it is skipped by OCR.
-- **Ctrl+S** saves JSON (multi-page document), **Ctrl+E** exports PNG (2× page size, white background).
+- **Del** deletes the lasso selection (strokes and typed text boxes). Typed text is saved with the page, exported in PNG/PDF, removed by the eraser, and moved/edited with the Text tool; it is skipped by OCR.
+- **Ctrl+S** saves JSON (multi-page document), **Ctrl+E** exports PNG (2× page size, white background). **File → Export PDF… (Ctrl+Shift+E)** exports all pages as a vector PDF, and **Export Current Page as PDF…** exports only the visible page.
 - **Page menu** (`Ctrl+Shift+N`, `PgUp`/`PgDn`): add/delete/switch pages; the toolbar shows `Page x / y`. Undo history is per page. Old single-page JSON files still open.
 - **Pen color:** toolbar swatch button with a fixed writing palette (ink black, midnight blue, royal blue, crimson, bordeaux, forest green, plum, warm brown, slate gray) plus a custom color picker; the last-used color is remembered.
 - **Pen size:** toolbar slider/spinbox (or `[` / `]`); the last-used size is remembered and stamped onto each new stroke. The pen cursor ring matches the stroke's on-screen footprint at the current zoom.
@@ -47,7 +47,7 @@ python -m pytest -q       # model / lasso / JSON — no display needed
 
 - `inktotext/model/` — `Page`/`Stroke`/`Point` dataclasses + geometry. Pure Python, no Qt.
 - `inktotext/ui/` — canvas (input → model points), stroke rendering, undo commands, main window.
-- `inktotext/io/` — JSON save/load, PNG export.
+- `inktotext/io/` — JSON save/load, PNG and PDF export.
 - `tests/` — headless pytest suite for the model, lasso hit-testing, JSON round-trip.
 
 `inktotext/ocr/` — provider abstraction (`base.py`), Gemini and OpenAI-compatible providers, settings/env resolution, and the Pillow rasterizer; `inktotext/ui/ocr_worker.py` runs calls off the GUI thread.

@@ -92,6 +92,7 @@ SHORTCUTS = [
     ("Ctrl+S", "Save"),
     ("Ctrl+Shift+S", "Save As"),
     ("Ctrl+E", "Export PNG"),
+    ("Ctrl+Shift+E", "Export PDF (all pages; current-page PDF is in the File menu)"),
     ("Ctrl+,", "Preferences"),
     ("Ctrl+Q", "Quit"),
 ]
@@ -219,6 +220,8 @@ class MainWindow(QMainWindow):
         self._rebuild_recent_menu()
         file_menu.addSeparator()
         file_menu.addAction(self._action("Export PNG…", "Ctrl+E", self._export_png))
+        file_menu.addAction(self._action("Export PDF…", "Ctrl+Shift+E", self._export_pdf_all))
+        file_menu.addAction(self._action("Export Current Page as PDF…", "", self._export_pdf_current))
         file_menu.addSeparator()
         file_menu.addAction(self._action("Quit", "Ctrl+Q", self.close))
 
@@ -989,5 +992,34 @@ class MainWindow(QMainWindow):
             return
         try:
             self._canvas.export_png(path_str)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+
+    def _default_pdf_path(self) -> Path:
+        if self._current_path is not None \
+                and self._current_path.name != "Untitled" \
+                and self._current_path.suffix:
+            return self._current_path.with_suffix(".pdf")
+        return Path.home() / "page.pdf"
+
+    def _export_pdf_all(self) -> None:
+        path_str, _ = QFileDialog.getSaveFileName(
+            self, "Export PDF", str(self._default_pdf_path()),
+            "PDF document (*.pdf)")
+        if not path_str:
+            return
+        try:
+            self._canvas.export_pdf_all(self._document.pages, path_str)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+
+    def _export_pdf_current(self) -> None:
+        path_str, _ = QFileDialog.getSaveFileName(
+            self, "Export Current Page as PDF", str(self._default_pdf_path()),
+            "PDF document (*.pdf)")
+        if not path_str:
+            return
+        try:
+            self._canvas.export_pdf_current(path_str)
         except OSError as exc:
             QMessageBox.warning(self, "Export failed", str(exc))
