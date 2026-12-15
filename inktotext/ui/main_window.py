@@ -8,14 +8,26 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap, QUndoStack
+from PySide6.QtCore import QThread
 from PySide6.QtWidgets import (
-    QColorDialog, QDialog, QFileDialog, QLabel, QMainWindow, QMenu, QMessageBox,
-    QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QVBoxLayout,
+    QApplication, QColorDialog, QDialog, QDockWidget, QFileDialog, QLabel,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
+    QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from inktotext.io.page_io import load_document, save_document
 from inktotext.model.types import Document, Page
+from inktotext.ocr import create_provider
+from inktotext.ocr.base import OCRProvider
+from inktotext.ocr.rasterize import rasterize_strokes
+from inktotext.ocr.settings import (
+    OcrSettings,
+    gemini_api_key,
+    openai_api_key,
+    resolve_debug_dir,
+)
 from inktotext.ui.canvas import CanvasView, Tool
+from inktotext.ui.ocr_worker import OCRWorker
 from inktotext.ui.preferences_dialog import PreferencesDialog
 from inktotext.ui.tuning import StrokeSettings
 
@@ -54,6 +66,7 @@ SHORTCUTS = [
     ("Ctrl+Z", "Undo"),
     ("Ctrl+Shift+Z / Ctrl+Y", "Redo"),
     ("Del", "Delete lasso selection"),
+    ("Ctrl+T", "Convert selection to text (OCR)"),
     ("Ctrl+N", "New document"),
     ("Ctrl+Shift+N", "New page (after current)"),
     ("PgUp / PgDn", "Previous / next page"),
@@ -117,7 +130,16 @@ class MainWindow(QMainWindow):
         self._color_button: QToolButton | None = None
         self._color_actions: dict[str, QAction] = {}
         self._tool_actions: dict[Tool, QAction] = {}
+        self._ocr_settings = self._load_ocr_settings()
+        self._provider: OCRProvider = create_provider(self._ocr_settings)
+        self._ocr_action: QAction | None = None
+        self._ocr_thread: QThread | None = None
+        self._ocr_worker: OCRWorker | None = None
+        self._ocr_status_label: QLabel | None = None
+        self._build_ocr_panel()
         self._build_toolbar()
+        self._build_ocr_status()
+        self._canvas.selection_changed.connect(self._on_selection_changed)
         self._build_menus()
         self._update_page_ui()
         self._sync_color_ui()
@@ -143,6 +165,13 @@ class MainWindow(QMainWindow):
             bar.addAction(action)
             self._tool_actions[tool] = action
         self._tool_actions[Tool.PEN].setChecked(True)
+        bar.addSeparator()
+        self._ocr_action = QAction("Convert to text", self)
+        self._ocr_action.setShortcut(QKeySequence("Ctrl+T"))
+        self._ocr_action.setToolTip("Convert selection to text (Ctrl+T)")
+        self._ocr_action.setEnabled(False)
+        self._ocr_action.triggered.connect(self._convert_selection)
+        bar.addAction(self._ocr_action)
 
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
@@ -173,6 +202,8 @@ class MainWindow(QMainWindow):
         edit_menu.addSeparator()
         edit_menu.addAction(self._action(
             "Delete selection", "Del", self._canvas.delete_selection))
+        if self._ocr_action is not None:
+            edit_menu.addAction(self._ocr_action)
         edit_menu.addSeparator()
         edit_menu.addAction(self._action("Zoom to fit", "Ctrl+0", self._canvas.fit_page))
         edit_menu.addSeparator()
@@ -258,13 +289,174 @@ class MainWindow(QMainWindow):
         self._sync_view_toggles()
 
     def _open_preferences(self) -> None:
-        dialog = PreferencesDialog(self._settings, self)
+        dialog = PreferencesDialog(self._settings, self._ocr_settings, self)
         if dialog.exec():  # nonzero == Accepted
             self._canvas.apply_settings()
             self._canvas.set_pen_color(self._settings.pen_color)
             self._save_stroke_settings()
+            self._save_ocr_settings()
+            self._provider = create_provider(self._ocr_settings)
+            self._update_ocr_status()
             self._sync_view_toggles()
             self._sync_color_ui()
+
+    # ------------------------------------------------------------------- OCR
+    def _load_ocr_settings(self) -> OcrSettings:
+        settings = OcrSettings()
+        for f in fields(settings):
+            raw = self._qsettings.value(f"ocr/{f.name}", None)
+            if raw is None:
+                continue
+            default = getattr(settings, f.name)
+            try:
+                value = bool(raw) if isinstance(default, bool) else type(default)(raw)
+            except (TypeError, ValueError):
+                continue
+            setattr(settings, f.name, value)
+        settings.validate()
+        return settings
+
+    def _save_ocr_settings(self) -> None:
+        for f in fields(self._ocr_settings):
+            self._qsettings.setValue(f"ocr/{f.name}", getattr(self._ocr_settings, f.name))
+        self._qsettings.sync()
+
+    def _build_ocr_panel(self) -> None:
+        dock = QDockWidget("Recognized text", self)
+        dock.setObjectName("ocrDock")
+        dock.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea
+                             | Qt.DockWidgetArea.RightDockWidgetArea)
+        body = QWidget(dock)
+        layout = QVBoxLayout(body)
+        self._ocr_error_label = QLabel("", body)
+        self._ocr_error_label.setWordWrap(True)
+        self._ocr_error_label.setStyleSheet("color: #b91c1c;")
+        self._ocr_error_label.hide()
+        layout.addWidget(self._ocr_error_label)
+        self._ocr_text = QPlainTextEdit(body)
+        self._ocr_text.setPlaceholderText("Recognized text will appear here…")
+        layout.addWidget(self._ocr_text)
+        self._ocr_copy_button = QPushButton("Copy", body)
+        self._ocr_copy_button.setEnabled(False)
+        self._ocr_copy_button.clicked.connect(self._copy_ocr_text)
+        layout.addWidget(self._ocr_copy_button)
+        dock.setWidget(body)
+        dock.hide()
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        self._ocr_dock = dock
+
+    def _build_ocr_status(self) -> None:
+        self._ocr_status_label = QLabel(self.statusBar())
+        self.statusBar().addPermanentWidget(self._ocr_status_label)
+        self._update_ocr_status()
+
+    def _update_ocr_status(self) -> None:
+        if self._ocr_status_label is None:
+            return
+        p = self._provider
+        model = p.model_name or "not configured"
+        key_missing = ((self._ocr_settings.provider == "openai-compatible"
+                        and not openai_api_key())
+                       or (self._ocr_settings.provider != "openai-compatible"
+                           and not gemini_api_key()))
+        suffix = " · no API key" if key_missing else ""
+        self._ocr_status_label.setText(f"OCR: {p.name} · {model}{suffix}")
+        self._ocr_status_label.setToolTip(
+            f"OCR provider: {p.name}, model: {model}{suffix}")
+
+    def _on_selection_changed(self, count: int) -> None:
+        if self._ocr_action is not None:
+            self._ocr_action.setEnabled(count > 0 and self._ocr_thread is None)
+
+    def _convert_selection(self) -> None:
+        if self._ocr_thread is not None:
+            return
+        strokes = self._canvas.selected_strokes()
+        if not strokes:
+            return
+        try:
+            png = rasterize_strokes(strokes)
+        except ValueError as exc:
+            self._show_ocr_error(str(exc))
+            return
+        saved = self._save_debug_png(png)
+        self._ocr_dock.show()
+        self._ocr_dock.raise_()
+        self._ocr_text.setPlainText("Recognizing…")
+        self._ocr_text.setEnabled(False)
+        self._ocr_copy_button.setEnabled(False)
+        self._ocr_error_label.hide()
+        if self._ocr_action is not None:
+            self._ocr_action.setEnabled(False)
+        self.statusBar().showMessage(
+            f"Recognizing via {self._provider.name}…"
+            + (f" (debug PNG: {saved})" if saved else ""), 0)
+        thread = QThread(self)
+        worker = OCRWorker(self._provider, png)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_ocr_finished)
+        worker.failed.connect(self._on_ocr_failed)
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self._ocr_thread, self._ocr_worker = thread, worker
+        thread.start()
+
+    def _save_debug_png(self, png: bytes) -> Path | None:
+        directory = resolve_debug_dir(self._ocr_settings)
+        if directory is None:
+            return None
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            from datetime import datetime
+            path = directory / f"ocr-input-{datetime.now():%Y%m%d-%H%M%S-%f}.png"
+            path.write_bytes(png)
+            return path
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not save debug PNG: {exc}", 5000)
+            return None
+
+    def _finish_ocr_thread(self) -> None:
+        self._ocr_thread = None
+        self._ocr_worker = None
+        self._on_selection_changed(len(self._canvas.selected_strokes()))
+
+    def _on_ocr_finished(self, text: str) -> None:
+        self._finish_ocr_thread()
+        self._ocr_text.setEnabled(True)
+        self._ocr_text.setPlainText(text)
+        self._ocr_copy_button.setEnabled(bool(text.strip()))
+        self.statusBar().showMessage(
+            f"Recognized {len(text)} characters via "
+            f"{self._provider.name} ({self._provider.model_name})", 5000)
+        if not text.strip():
+            self._ocr_error_label.setText("No text was recognized in the selection.")
+            self._ocr_error_label.show()
+
+    def _on_ocr_failed(self, message: str) -> None:
+        self._finish_ocr_thread()
+        self._ocr_text.setEnabled(True)
+        self._ocr_text.setPlainText("")
+        self._ocr_copy_button.setEnabled(False)
+        self._show_ocr_error(message)
+        self.statusBar().showMessage(message, 8000)
+
+    def _show_ocr_error(self, message: str) -> None:
+        self._ocr_dock.show()
+        self._ocr_error_label.setText(message)
+        self._ocr_error_label.show()
+
+    def _copy_ocr_text(self) -> None:
+        QApplication.clipboard().setText(self._ocr_text.toPlainText())
+        self.statusBar().showMessage("Copied recognized text", 3000)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        if self._ocr_thread is not None:
+            self._ocr_thread.quit()
+            self._ocr_thread.wait(int(self._ocr_settings.timeout_s * 1000) + 5000)
+        super().closeEvent(event)
 
     # ------------------------------------------------------------ pen color
     @staticmethod

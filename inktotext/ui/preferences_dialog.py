@@ -8,15 +8,21 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFormLayout, QGroupBox, QSpinBox, QVBoxLayout, QWidget,
+    QFormLayout, QGroupBox, QLabel, QLineEdit, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from inktotext.ocr.settings import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_OPENAI_BASE_URL,
+    OcrSettings,
+)
 from inktotext.ui.tuning import StrokeSettings
 
 _FILTER_LABELS = {"off": "Off", "ema": "EMA (light, low lag)",
                   "one_euro": "One Euro (smooth, more lag)"}
 _POINTER_LABELS = {"dot_circle": "Dot + circle", "crosshair": "Crosshair (+)",
                    "dot": "Dot only", "circle": "Circle only"}
+_PROVIDER_LABELS = {"gemini": "Gemini", "openai-compatible": "OpenAI-compatible"}
 
 
 def _double(name: str, value: float, lo: float, hi: float, step: float,
@@ -43,10 +49,13 @@ def _combo(name: str, items: dict[str, str], current: str) -> QComboBox:
 
 
 class PreferencesDialog(QDialog):
-    def __init__(self, settings: StrokeSettings, parent: QWidget | None = None) -> None:
+    def __init__(self, settings: StrokeSettings,
+                 ocr_settings: OcrSettings | None = None,
+                 parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Preferences")
         self._settings = settings
+        self._ocr = ocr_settings or OcrSettings()
 
         # --- input smoothing ---------------------------------------------
         input_group = QGroupBox("Input smoothing (pen sampling)")
@@ -100,6 +109,40 @@ class PreferencesDialog(QDialog):
         self._pointer_size.setValue(settings.pointer_size_px)
         pointer_form.addRow("Size", self._pointer_size)
 
+        # --- OCR ----------------------------------------------------------
+        ocr = self._ocr
+        ocr_group = QGroupBox("OCR (Convert to text)")
+        ocr_form = QFormLayout(ocr_group)
+        self._ocr_provider = _combo("ocr_provider_combo", _PROVIDER_LABELS,
+                                    ocr.provider)
+        ocr_form.addRow("Provider", self._ocr_provider)
+        self._gemini_model = QLineEdit(ocr.gemini_model)
+        self._gemini_model.setObjectName("ocr_gemini_model_edit")
+        self._gemini_model.setPlaceholderText(
+            f"or INKTOTEXT_GEMINI_MODEL (default: {DEFAULT_GEMINI_MODEL})")
+        ocr_form.addRow("Gemini model", self._gemini_model)
+        self._openai_model = QLineEdit(ocr.openai_model)
+        self._openai_model.setObjectName("ocr_openai_model_edit")
+        self._openai_model.setPlaceholderText("or OPENAI_MODEL env var")
+        ocr_form.addRow("OpenAI-compatible model", self._openai_model)
+        self._openai_base_url = QLineEdit(ocr.openai_base_url)
+        self._openai_base_url.setObjectName("ocr_openai_base_url_edit")
+        self._openai_base_url.setPlaceholderText(
+            f"or OPENAI_BASE_URL (default: {DEFAULT_OPENAI_BASE_URL})")
+        ocr_form.addRow("OpenAI-compatible base URL", self._openai_base_url)
+        self._ocr_timeout = _double("ocr_timeout_spin", ocr.timeout_s,
+                                    5.0, 300.0, 5.0, 0, " s")
+        ocr_form.addRow("Request timeout", self._ocr_timeout)
+        self._ocr_debug = QCheckBox("Save rasterized PNG sent to the model (debug)")
+        self._ocr_debug.setObjectName("ocr_debug_check")
+        self._ocr_debug.setChecked(ocr.debug_save_png)
+        ocr_form.addRow(self._ocr_debug)
+        hint = QLabel("API keys come from the environment only: "
+                      "GEMINI_API_KEY / OPENAI_API_KEY. "
+                      "INKTOTEXT_OCR_DEBUG_DIR overrides the debug PNG folder.")
+        hint.setWordWrap(True)
+        ocr_form.addRow(hint)
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -109,6 +152,7 @@ class PreferencesDialog(QDialog):
         layout.addWidget(input_group)
         layout.addWidget(render_group)
         layout.addWidget(pointer_group)
+        layout.addWidget(ocr_group)
         layout.addWidget(buttons)
         self._sync_param_states()
 
@@ -134,4 +178,12 @@ class PreferencesDialog(QDialog):
         s.pointer_shape = self._pointer_shape.currentData()
         s.pointer_size_px = self._pointer_size.value()
         s.validate()
+        o = self._ocr
+        o.provider = self._ocr_provider.currentData()
+        o.gemini_model = self._gemini_model.text()
+        o.openai_model = self._openai_model.text()
+        o.openai_base_url = self._openai_base_url.text()
+        o.timeout_s = self._ocr_timeout.value()
+        o.debug_save_png = self._ocr_debug.isChecked()
+        o.validate()
         super().accept()

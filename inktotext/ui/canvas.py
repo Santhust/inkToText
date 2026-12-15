@@ -10,8 +10,8 @@ import time
 from enum import Enum
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import (  # noqa: F401  (QColor used for pen color)
-    QBrush, QColor, QMouseEvent, QPainter, QPen, QPolygonF, QTabletEvent, QUndoStack, QWheelEvent,
+from PySide6.QtGui import (
+    QBrush, QColor, QCursor, QMouseEvent, QPainter, QPen, QPolygonF, QTabletEvent, QUndoStack, QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene, QGraphicsView,
@@ -45,6 +45,7 @@ class Tool(Enum):
 
 class CanvasView(QGraphicsView):
     zoom_changed = Signal(float)
+    selection_changed = Signal(int)  # selected stroke count
 
     def __init__(self, undo_stack: QUndoStack, parent=None,
                  settings: StrokeSettings | None = None) -> None:
@@ -63,6 +64,7 @@ class CanvasView(QGraphicsView):
 
         self._tool = Tool.PEN
         self._pen_color = "#111111"
+        self._expected_cursor: QCursor | None = None
         self._items: dict[str, StrokeItem] = {}
         self._selected: set[str] = set()
 
@@ -104,21 +106,51 @@ class CanvasView(QGraphicsView):
         if parsed.isValid():
             self._pen_color = parsed.name().lower()
 
+    def _apply_cursor(self, cursor: QCursor) -> None:
+        self._expected_cursor = cursor
+        self.setCursor(cursor)
+
+    def _ensure_cursor(self) -> None:
+        """Re-apply our cursor if something external replaced it.
+
+        On Wayland, losing tablet proximity makes the compositor restore
+        the mouse (arrow) cursor, and Qt does not automatically re-apply
+        the widget cursor when the pen re-enters proximity — so without
+        this, the custom pen cursor never comes back until the tool is
+        re-selected.
+        """
+        # NOTE: cursor() returns a copy that compares unequal even when it
+        # legitimately holds our cursor, so compare by shape (a Wayland
+        # reset shows up as ArrowCursor replacing Bitmap/Cross/hand).
+        if self._expected_cursor is not None \
+                and self.cursor().shape() != self._expected_cursor.shape():
+            self.setCursor(self._expected_cursor)
+
+    def enterEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        self._ensure_cursor()
+        super().enterEvent(event)
+
     def set_tool(self, tool: Tool) -> None:
         self._tool = tool
         if tool is Tool.PEN:
             s = self._settings
-            self.setCursor(make_pointer_cursor(s.pointer_shape, s.pointer_size_px))
+            self._apply_cursor(make_pointer_cursor(s.pointer_shape, s.pointer_size_px))
         elif tool is Tool.ERASER:
             # Circle sized to the actual eraser brush footprint.
-            self.setCursor(make_eraser_cursor(int(ERASER_RADIUS_PX * 2)))
+            self._apply_cursor(make_eraser_cursor(int(ERASER_RADIUS_PX * 2)))
         elif tool is Tool.LASSO:
-            self.setCursor(Qt.CursorShape.CrossCursor)
+            self._apply_cursor(QCursor(Qt.CursorShape.CrossCursor))
         else:  # PAN
-            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self._apply_cursor(QCursor(Qt.CursorShape.OpenHandCursor))
+
+    def selected_strokes(self) -> list[Stroke]:
+        """Selected strokes in page order (for OCR rasterization)."""
+        return [s for s in self._page.strokes if s.id in self._selected]
 
     def set_page(self, page: Page) -> None:
-        self._selected.clear()
+        if self._selected:
+            self._selected.clear()
+            self.selection_changed.emit(0)
         self._cancel_in_progress()
         self._page = page
         self._rebuild_scene()
@@ -133,6 +165,7 @@ class CanvasView(QGraphicsView):
         if not strokes:
             return
         self._selected.clear()
+        self.selection_changed.emit(0)
         self._undo_stack.push(RemoveStrokesCommand(
             self._page, strokes, self._on_stroke_added, self._on_stroke_removed,
             "Delete selection"))
@@ -222,6 +255,7 @@ class CanvasView(QGraphicsView):
         for sid in self._selected:
             if item := self._items.get(sid):
                 item.set_highlighted(True)
+        self.selection_changed.emit(len(self._selected))
 
     # ---------------------------------------------------------------- input
     def _scale(self) -> float:
@@ -429,7 +463,7 @@ class CanvasView(QGraphicsView):
     def _begin_pan(self, view_pos: QPointF) -> None:
         self._panning = True
         self._pan_last = view_pos
-        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        self._apply_cursor(QCursor(Qt.CursorShape.ClosedHandCursor))
 
     def _continue_pan(self, view_pos: QPointF) -> None:
         if self._pan_last is None:
@@ -448,6 +482,19 @@ class CanvasView(QGraphicsView):
     # ------------------------------------------------------------ Qt events
     def tabletEvent(self, event: QTabletEvent) -> None:  # noqa: N802 (Qt name)
         self._last_tablet_at = time.monotonic()
+        if event.type() == event.Type.TabletEnterProximity:
+            # Wayland: the compositor drops our custom cursor to the arrow
+            # when proximity is lost and Qt does not restore it on re-entry.
+            logger.debug("tablet entered proximity; restoring cursor")
+            self._ensure_cursor()
+            event.accept()
+            return
+        if event.type() == event.Type.TabletLeaveProximity:
+            logger.debug("tablet left proximity (mode=%s)", self._mode)
+            if self._mode is not None and self._input_source == "tablet":
+                self._finish()  # contact ended without a release event
+            event.accept()
+            return
         # The PointerType enum moved between PySide6 versions (QTabletEvent ->
         # QPointingDevice), so match on the member name ("Pen"/"Eraser"/...)
         # rather than a specific enum class.
@@ -482,6 +529,8 @@ class CanvasView(QGraphicsView):
                 self._continue_pan(event.position())
             elif self._mode is not None and self._input_source == "tablet":
                 self._continue_tablet(point, barrel_held, eraser_tip)
+            elif self._mode is None:
+                self._ensure_cursor()  # hovering: reclaim cursor if Wayland reset it
         elif event.type() == event.Type.TabletRelease:
             if self._panning:
                 self._end_pan()
@@ -531,6 +580,7 @@ class CanvasView(QGraphicsView):
                 event.position(), MOUSE_PRESSURE, int(event.timestamp())))
             event.accept()
         else:
+            self._ensure_cursor()
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
