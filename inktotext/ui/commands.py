@@ -50,6 +50,32 @@ class RemoveStrokesCommand(QUndoCommand):
             self._on_added(stroke)
 
 
+class UpdateStrokesCommand(QUndoCommand):
+    """Move/rotate of a selection as one step: before/after Stroke
+    snapshots (same ids); the live strokes' points are replaced to match."""
+    def __init__(self, page: Page, before: list[Stroke], after: list[Stroke],
+                 on_changed: SyncCallback, text: str = "Move selection") -> None:
+        super().__init__(text)
+        self._page = page
+        self._before = [s.copy() for s in before]
+        self._after = [s.copy() for s in after]
+        self._on_changed = on_changed
+
+    def _apply(self, snapshots: list[Stroke]) -> None:
+        for snapshot in snapshots:
+            stroke = self._page.get_stroke(snapshot.id)
+            if stroke is None:
+                continue
+            stroke.points = list(snapshot.points)
+            self._on_changed(stroke)
+
+    def redo(self) -> None:
+        self._apply(self._after)
+
+    def undo(self) -> None:
+        self._apply(self._before)
+
+
 def _apply_text(block: TextBlock, snapshot: TextBlock) -> None:
     block.x, block.y = snapshot.x, snapshot.y
     block.text = snapshot.text

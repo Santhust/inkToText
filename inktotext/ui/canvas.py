@@ -5,23 +5,24 @@ commands. It never builds model objects from rendered items.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from enum import Enum
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QCursor, QMouseEvent, QPainter, QPen, QPolygonF, QTabletEvent, QUndoStack, QWheelEvent,
+    QBrush, QColor, QCursor, QMouseEvent, QPainter, QPen, QPolygonF, QTabletEvent, QTransform, QUndoStack, QWheelEvent,
 )
 from PySide6.QtWidgets import (
-    QApplication, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
-    QGraphicsView,
+    QApplication, QGraphicsEllipseItem, QGraphicsPolygonItem, QGraphicsRectItem,
+    QGraphicsScene, QGraphicsView,
 )
 
 from inktotext.io.png_export import export_png as render_png_to_file
-from inktotext.model.geometry import point_in_polygon, point_in_rect_expanded, stroke_hit_by_eraser, strokes_inside_polygon
+from inktotext.model.geometry import point_in_polygon, point_in_rect_expanded, points_bounds, rotate_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
 from inktotext.model.types import Page, Point, Stroke, TextBlock
-from inktotext.ui.commands import AddStrokeCommand, AddTextCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateTextCommand
+from inktotext.ui.commands import AddStrokeCommand, AddTextCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateStrokesCommand, UpdateTextCommand
 from inktotext.ui.cursor import make_eraser_cursor, make_pointer_cursor
 from inktotext.ui.input_filter import EMAFilter2D, OneEuroFilter2D, PassthroughFilter
 from inktotext.ui.stroke_item import StrokeItem
@@ -36,6 +37,12 @@ if os.environ.get("INKTOTEXT_DEBUG") and not logging.getLogger().handlers:
 MOUSE_PRESSURE = 0.5       # fallback pressure for plain mouse input
 ERASER_RADIUS_PX = 14.0    # on-screen brush radius, converted to scene units
 ZOOM_MIN, ZOOM_MAX = 0.05, 16.0
+SEL_BOX_PAD_PX = 10.0      # selection box padding around the ink (screen px)
+SEL_HIT_TOLERANCE_PX = 6.0  # grab tolerance for the selection box (screen px)
+SEL_HANDLE_RADIUS_PX = 9.0  # rotate-handle radius (screen px)
+SEL_HANDLE_GAP_PX = 30.0   # handle centre distance above the box (screen px)
+SEL_MOVE_THRESHOLD_SQ = 16.0  # scene units^2, mirrors the text-drag threshold
+SEL_ROTATE_THRESHOLD_DEG = 0.5
 
 
 class Tool(Enum):
@@ -95,6 +102,10 @@ class CanvasView(QGraphicsView):
         self._barrel_erasing = False  # erase session started via pen barrel button
         self._lasso_points: list[Point] = []
         self._lasso_item: QGraphicsPolygonItem | None = None
+        # selection overlay + move/rotate drag (Lasso tool only)
+        self._sel_box_item: QGraphicsRectItem | None = None
+        self._sel_handle_item: QGraphicsEllipseItem | None = None
+        self._sel_drag: dict | None = None
         self._last_tablet_at = 0.0
 
         self._space_down = False
@@ -177,6 +188,7 @@ class CanvasView(QGraphicsView):
         # Switching tools finishes any text edit first (no-op when not
         # editing), so no editor can linger focused under another tool.
         self._commit_text_edit()
+        self._sel_cancel()
         self._text_drag = None
         # Defensive: clear editor state from any item that still holds
         # scene focus without an active edit session, so it cannot
@@ -197,6 +209,7 @@ class CanvasView(QGraphicsView):
             self._apply_cursor(QCursor(Qt.CursorShape.IBeamCursor))
         else:  # PAN
             self._apply_cursor(QCursor(Qt.CursorShape.OpenHandCursor))
+        self._sync_selection_overlay()
 
     @property
     def text_font_size(self) -> float:
@@ -248,6 +261,7 @@ class CanvasView(QGraphicsView):
         self.fitInView(self._page_rect(), Qt.AspectRatioMode.KeepAspectRatio)
         self.zoom_changed.emit(self._scale())
         self._refresh_pen_cursor()
+        self._sync_selection_overlay()
 
     def zoom_to_100_percent(self) -> None:
         """100% zoom: 1 scene unit per view pixel, keeping the current
@@ -257,6 +271,7 @@ class CanvasView(QGraphicsView):
         self.centerOn(center)
         self.zoom_changed.emit(self._scale())
         self._refresh_pen_cursor()
+        self._sync_selection_overlay()
 
     def delete_selection(self) -> None:
         strokes = [self._page.get_stroke(sid) for sid in self._selected]
@@ -267,6 +282,7 @@ class CanvasView(QGraphicsView):
             return
         self._selected.clear()
         self.selection_changed.emit(0)
+        self._sync_selection_overlay()
         stack = self._undo_stack
         commands = []
         if strokes:
@@ -292,9 +308,15 @@ class CanvasView(QGraphicsView):
                 item.set_highlighted(False)
             if titem := self._text_items.get(sid):
                 titem.set_highlighted(False)
+        overlay = [i for i in (self._sel_box_item, self._sel_handle_item)
+                   if i is not None]
+        for item in overlay:  # selection chrome must not leak into export
+            item.setVisible(False)
         try:
             render_png_to_file(self._scene, self._page_rect(), path, scale=2.0)
         finally:
+            for item in overlay:
+                item.setVisible(True)
             for sid in was_selected:
                 if item := self._items.get(sid):
                     item.set_highlighted(True)
@@ -383,6 +405,228 @@ class CanvasView(QGraphicsView):
             if titem := self._text_items.get(sid):
                 titem.set_highlighted(True)
         self.selection_changed.emit(len(self._selected))
+        self._sync_selection_overlay()
+
+    # ------------------------------------------- selection move / rotate
+    # With the Lasso tool active a selection shows a bounding box plus a
+    # rotate handle above it. Pressing inside the box drags (moves) the
+    # whole selection; pressing the handle rotates the strokes around the
+    # box centre (typed text stays put — TextBlock has no rotation yet).
+    # Live preview offsets/transforms the scene items only; the model is
+    # baked on release as a single undo step (points are immutable copies).
+
+    def _px_to_scene(self, px: float) -> float:
+        scale = self._scale()
+        return px / scale if scale > 0 else px
+
+    def _selection_rect(self) -> QRectF | None:
+        """Scene rect around the selection's ink/text, padded on screen."""
+        rect: QRectF | None = None
+        for stroke in self.selected_strokes():
+            bounds = points_bounds(stroke.points)
+            if bounds is None:
+                continue
+            r = QRectF(bounds[0], bounds[1],
+                       bounds[2] - bounds[0], bounds[3] - bounds[1])
+            rect = r if rect is None else rect.united(r)
+        for block in self.selected_texts():
+            if item := self._text_items.get(block.id):
+                r = item.sceneBoundingRect()
+                rect = r if rect is None else rect.united(r)
+        if rect is None:
+            return None
+        pad = self._px_to_scene(SEL_BOX_PAD_PX)
+        return rect.adjusted(-pad, -pad, pad, pad)
+
+    def _handle_geometry(self, rect: QRectF) -> tuple[float, float, float]:
+        """(centre_x, centre_y, radius) of the rotate handle, scene units."""
+        return (rect.center().x(),
+                rect.top() - self._px_to_scene(SEL_HANDLE_GAP_PX),
+                self._px_to_scene(SEL_HANDLE_RADIUS_PX))
+
+    def _remove_selection_overlay(self) -> None:
+        for item in (self._sel_box_item, self._sel_handle_item):
+            if item is not None and item.scene() is not None:
+                self._scene.removeItem(item)
+        self._sel_box_item = self._sel_handle_item = None
+
+    def _sync_selection_overlay(self) -> None:
+        """(Re)draw box+handle for the current selection. Lasso tool only,
+        so the box never shows under the pen/eraser tools."""
+        self._remove_selection_overlay()
+        if self._tool is not Tool.LASSO or not self._selected:
+            return
+        rect = self._selection_rect()
+        if rect is None:
+            return
+        pen = QPen(QColor(0x1E90FF))
+        pen.setCosmetic(True)
+        box = QGraphicsRectItem(rect)
+        box.setPen(pen)
+        box.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        box.setZValue(5)
+        self._scene.addItem(box)
+        self._sel_box_item = box
+        if self.selected_strokes():  # rotation applies to strokes only
+            hx, hy, hr = self._handle_geometry(rect)
+            handle = QGraphicsEllipseItem(hx - hr, hy - hr, 2 * hr, 2 * hr)
+            handle.setPen(pen)
+            handle.setBrush(QBrush(QColor(0xFFFFFF)))
+            handle.setZValue(6)
+            self._scene.addItem(handle)
+            self._sel_handle_item = handle
+
+    def _sel_press(self, point: Point, source: str) -> bool:
+        """Start a selection move/rotate drag when the press lands on the
+        handle or inside the selection box. False -> caller starts a lasso."""
+        if self._tool is not Tool.LASSO or not self._selected or self._editing_item is not None:
+            return False
+        rect = self._selection_rect()
+        if rect is None:
+            return False
+        center = rect.center()
+        kind = None
+        if self._sel_handle_item is not None:
+            hx, hy, hr = self._handle_geometry(rect)
+            hit_r = hr + self._px_to_scene(SEL_HIT_TOLERANCE_PX)
+            if (point.x - hx) ** 2 + (point.y - hy) ** 2 <= hit_r ** 2:
+                kind = "rotate"
+        if kind is None:
+            tol = self._px_to_scene(SEL_HIT_TOLERANCE_PX)
+            if rect.adjusted(-tol, -tol, tol, tol).contains(point.x, point.y):
+                kind = "move"
+        if kind is None:
+            return False
+        self._sel_drag = {
+            "kind": kind, "source": source, "start": point,
+            "strokes": {s.id: s.copy() for s in self.selected_strokes()},
+            "texts": {t.id: t.copy() for t in self.selected_texts()},
+            "center": (center.x(), center.y()),
+            "start_angle": math.degrees(math.atan2(point.y - center.y(),
+                                                   point.x - center.x())),
+            "dx": 0.0, "dy": 0.0, "angle": 0.0, "moved": False,
+        }
+        return True
+
+    def _sel_move(self, point: Point, modifiers=None) -> bool:
+        drag = self._sel_drag
+        if drag is None:
+            return False
+        if drag["kind"] == "move":
+            dx = point.x - drag["start"].x
+            dy = point.y - drag["start"].y
+            if not drag["moved"] and dx * dx + dy * dy < SEL_MOVE_THRESHOLD_SQ:
+                return True
+            drag["moved"] = True
+            drag["dx"], drag["dy"] = dx, dy
+            for sid in drag["strokes"]:
+                if item := self._items.get(sid):
+                    item.setPos(dx, dy)
+            for tid, orig in drag["texts"].items():
+                if titem := self._text_items.get(tid):
+                    titem.setPos(orig.x + dx, orig.y + dy)
+            for overlay in (self._sel_box_item, self._sel_handle_item):
+                if overlay is not None:
+                    overlay.setPos(dx, dy)
+        else:  # rotate
+            cx, cy = drag["center"]
+            angle = math.degrees(math.atan2(point.y - cy, point.x - cx)) \
+                - drag["start_angle"]
+            angle = (angle + 180.0) % 360.0 - 180.0
+            if modifiers is not None and modifiers & Qt.KeyboardModifier.ShiftModifier:
+                angle = snap_angle(angle, 15.0)
+            drag["angle"] = angle
+            drag["moved"] = abs(angle) >= SEL_ROTATE_THRESHOLD_DEG
+            transform = QTransform().translate(cx, cy).rotate(angle).translate(-cx, -cy)
+            for sid in drag["strokes"]:
+                if item := self._items.get(sid):
+                    item.setTransform(transform)
+            for overlay in (self._sel_box_item, self._sel_handle_item):
+                if overlay is not None:
+                    overlay.setTransform(transform)
+        return True
+
+    def _sel_reset_preview(self) -> None:
+        drag = self._sel_drag
+        if drag is None:
+            return
+        for sid in drag["strokes"]:
+            if item := self._items.get(sid):
+                item.setPos(0.0, 0.0)
+                item.setTransform(QTransform())
+        for tid, orig in drag["texts"].items():
+            if titem := self._text_items.get(tid):
+                titem.setPos(orig.x, orig.y)
+        for overlay in (self._sel_box_item, self._sel_handle_item):
+            if overlay is not None:
+                overlay.setPos(0.0, 0.0)
+                overlay.setTransform(QTransform())
+
+    def _sel_cancel(self) -> None:
+        if self._sel_drag is None:
+            return
+        self._sel_reset_preview()
+        self._sel_drag = None
+        self._sync_selection_overlay()
+
+    def _sel_release(self, point: Point | None = None, modifiers=None) -> bool:
+        """Bake the drag into the model as one undo step. ``point=None``
+        (tablet lost proximity / missed release) commits the last preview."""
+        if self._sel_drag is None:
+            return False
+        if point is not None:
+            self._sel_move(point, modifiers)
+        drag = self._sel_drag
+        self._sel_reset_preview()
+        self._sel_drag = None
+        if drag["moved"]:
+            commands = []
+            if drag["kind"] == "move":
+                dx, dy = drag["dx"], drag["dy"]
+                before = list(drag["strokes"].values())
+                after = []
+                for orig in before:
+                    moved = orig.copy()
+                    moved.points = translate_points(orig.points, dx, dy)
+                    after.append(moved)
+                if after:
+                    commands.append(UpdateStrokesCommand(
+                        self._page, before, after, self._on_stroke_changed,
+                        "Move selection"))
+                for orig in drag["texts"].values():
+                    moved = orig.copy()
+                    moved.x, moved.y = orig.x + dx, orig.y + dy
+                    commands.append(UpdateTextCommand(
+                        self._page, orig.copy(), moved, self._on_text_changed))
+                label = "Move selection"
+            else:
+                cx, cy = drag["center"]
+                before = list(drag["strokes"].values())
+                after = []
+                for orig in before:
+                    rotated = orig.copy()
+                    rotated.points = rotate_points(orig.points, cx, cy,
+                                                   drag["angle"])
+                    after.append(rotated)
+                if after:
+                    commands.append(UpdateStrokesCommand(
+                        self._page, before, after, self._on_stroke_changed,
+                        "Rotate selection"))
+                label = "Rotate selection"
+            if len(commands) == 1:
+                self._undo_stack.push(commands[0])
+            elif commands:
+                stack = self._undo_stack
+                stack.beginMacro(label)
+                for cmd in commands:
+                    stack.push(cmd)
+                stack.endMacro()
+        self._sync_selection_overlay()
+        return True
+
+    def _on_stroke_changed(self, stroke: Stroke) -> None:
+        if item := self._items.get(stroke.id):
+            item.rebuild()
 
     # ---------------------------------------------------------- typed text
     def _on_text_added(self, block: TextBlock) -> None:
@@ -616,6 +860,7 @@ class CanvasView(QGraphicsView):
                 stack.endMacro()
             if touched_texts:
                 self.selection_changed.emit(len(self._selected))
+        self._sync_selection_overlay()
         self._barrel_erasing = False
 
     def _begin(self, mode: Tool, source: str, first: Point,
@@ -725,6 +970,7 @@ class CanvasView(QGraphicsView):
 
     def _cancel_in_progress(self) -> None:
         self._commit_text_edit()
+        self._sel_cancel()
         self._text_drag = None
         if self._live_item is not None:
             self._scene.removeItem(self._live_item)
@@ -804,7 +1050,9 @@ class CanvasView(QGraphicsView):
             return
         if event.type() == event.Type.TabletLeaveProximity:
             logger.debug("tablet left proximity (mode=%s)", self._mode)
-            if self._mode is not None and self._input_source == "tablet":
+            if self._sel_drag is not None and self._sel_drag["source"] == "tablet":
+                self._sel_release()  # bake last preview; no release event
+            elif self._mode is not None and self._input_source == "tablet":
                 self._finish()  # contact ended without a release event
             event.accept()
             return
@@ -821,6 +1069,11 @@ class CanvasView(QGraphicsView):
         # Pen barrel (side) button, reported as the right mouse button.
         barrel_held = bool(event.buttons() & Qt.MouseButton.RightButton)
         point = self._to_point(event.position(), event.pressure(), int(event.timestamp()))
+        if (event.type() == event.Type.TabletPress and self._sel_drag is not None
+                and self._sel_drag["source"] == "tablet" and not barrel_held
+                and not self._panning):
+            # Missed release: bake the previous selection drag, not this point.
+            self._sel_release()
         if (event.type() == event.Type.TabletPress and self._mode is not None
                 and self._input_source == "tablet" and not barrel_held
                 and not self._panning):
@@ -829,7 +1082,10 @@ class CanvasView(QGraphicsView):
             logger.debug("tablet press while stroke active; finishing previous stroke")
             self._finish()
         if event.type() == event.Type.TabletPress and self._mode is None and not self._panning:
-            if self._tool is Tool.PAN:
+            if not eraser_tip and not barrel_held and self._tool is Tool.LASSO \
+                    and self._sel_press(point, "tablet"):
+                pass  # selection move/rotate drag started; moves follow below
+            elif self._tool is Tool.PAN:
                 self._begin_pan(event.position())
             elif self._effective_tool(eraser_tip, barrel_held) is Tool.TEXT:
                 self._text_press(point, "tablet")
@@ -844,6 +1100,8 @@ class CanvasView(QGraphicsView):
                 self._continue_pan(event.position())
             elif self._text_drag is not None and self._text_drag["source"] == "tablet":
                 self._text_move(point)
+            elif self._sel_drag is not None and self._sel_drag["source"] == "tablet":
+                self._sel_move(point, event.modifiers())
             elif self._mode is not None and self._input_source == "tablet":
                 self._continue_tablet(point, barrel_held, eraser_tip)
             elif self._mode is None:
@@ -853,6 +1111,8 @@ class CanvasView(QGraphicsView):
                 self._end_pan()
             elif self._text_drag is not None and self._text_drag["source"] == "tablet":
                 self._text_release(point)
+            elif self._sel_drag is not None and self._sel_drag["source"] == "tablet":
+                self._sel_release(point, event.modifiers())
             elif self._mode is not None and self._input_source == "tablet":
                 self._finish()
 
@@ -893,6 +1153,9 @@ class CanvasView(QGraphicsView):
             else:
                 event.accept()
             return
+        if self._tool is Tool.LASSO and self._sel_press(point, "mouse"):
+            event.accept()
+            return
         self._begin(self._tool, "mouse", point)
         event.accept()
 
@@ -903,6 +1166,11 @@ class CanvasView(QGraphicsView):
         elif self._text_drag is not None and self._text_drag["source"] == "mouse":
             self._text_move(self._to_point(
                 event.position(), MOUSE_PRESSURE, int(event.timestamp())))
+            event.accept()
+        elif self._sel_drag is not None and self._sel_drag["source"] == "mouse":
+            self._sel_move(self._to_point(
+                event.position(), MOUSE_PRESSURE, int(event.timestamp())),
+                event.modifiers())
             event.accept()
         elif self._mode is not None and self._input_source == "mouse":
             self._continue(self._to_point(
@@ -919,6 +1187,11 @@ class CanvasView(QGraphicsView):
         elif self._text_drag is not None and self._text_drag["source"] == "mouse":
             self._text_release(self._to_point(
                 event.position(), MOUSE_PRESSURE, int(event.timestamp())))
+            event.accept()
+        elif self._sel_drag is not None and self._sel_drag["source"] == "mouse":
+            self._sel_release(self._to_point(
+                event.position(), MOUSE_PRESSURE, int(event.timestamp())),
+                event.modifiers())
             event.accept()
         elif self._mode is not None and self._input_source == "mouse":
             self._finish()
@@ -961,6 +1234,7 @@ class CanvasView(QGraphicsView):
             self.scale(effective, effective)
             self.zoom_changed.emit(new_scale)
             self._refresh_pen_cursor()
+            self._sync_selection_overlay()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if self._editing_item is not None:
@@ -976,6 +1250,10 @@ class CanvasView(QGraphicsView):
             # Focused text item normally consumes keys first; if the view
             # sees them anyway, forward so typing still works.
             super().keyPressEvent(event)
+            return
+        if event.key() == Qt.Key.Key_Escape and self._sel_drag is not None:
+            self._sel_cancel()
+            event.accept()
             return
         if event.key() == Qt.Key.Key_Space:
             self._space_down = True

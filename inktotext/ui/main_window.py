@@ -71,7 +71,7 @@ SHORTCUTS = [
     ("[ / ]", "Decrease / increase pen size"),
     ("T", "Text tool (click page to type; Esc / Ctrl+Enter to finish)"),
     ("E", "Eraser tool"),
-    ("L", "Lasso tool"),
+    ("L", "Lasso tool (drag a selection to move it, drag its top handle to rotate; Shift snaps rotate to 15°)"),
     ("H", "Pan tool"),
     ("Hold Space + drag", "Pan canvas temporarily"),
     ("Middle-drag", "Pan canvas"),

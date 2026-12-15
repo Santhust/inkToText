@@ -1,5 +1,8 @@
-"""Pure-Python geometry helpers for lasso hit-testing and the eraser."""
+"""Pure-Python geometry helpers for lasso hit-testing, the eraser, and
+selection move/rotate transforms."""
 from __future__ import annotations
+
+import math
 
 from inktotext.model.types import Page, Point, Stroke
 
@@ -65,6 +68,41 @@ def point_in_rect_expanded(point: Point, cx: float, cy: float,
     dx = max(abs(point.x - cx) - half_w, 0.0)
     dy = max(abs(point.y - cy) - half_h, 0.0)
     return dx * dx + dy * dy <= radius * radius
+
+
+def points_bounds(points: list[Point]) -> tuple[float, float, float, float] | None:
+    """(min_x, min_y, max_x, max_y) of points, or None when empty."""
+    if not points:
+        return None
+    return (min(p.x for p in points), min(p.y for p in points),
+            max(p.x for p in points), max(p.y for p in points))
+
+
+def translate_points(points: list[Point], dx: float, dy: float) -> list[Point]:
+    """New Points offset by (dx, dy); pressure/timestamp preserved."""
+    return [Point(p.x + dx, p.y + dy, p.pressure, p.timestamp) for p in points]
+
+
+def rotate_points(points: list[Point], cx: float, cy: float,
+                  angle_degrees: float) -> list[Point]:
+    """New Points rotated about (cx, cy). Positive angle is clockwise on
+    screen (scene y grows downward). Pressure/timestamp preserved."""
+    rad = math.radians(angle_degrees)
+    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    out = []
+    for p in points:
+        dx, dy = p.x - cx, p.y - cy
+        out.append(Point(cx + dx * cos_a - dy * sin_a,
+                         cy + dx * sin_a + dy * cos_a,
+                         p.pressure, p.timestamp))
+    return out
+
+
+def snap_angle(angle_degrees: float, step: float = 15.0) -> float:
+    """Nearest multiple of ``step`` degrees."""
+    if step <= 0:
+        return float(angle_degrees)
+    return round(angle_degrees / step) * step
 
 
 def strokes_inside_polygon(

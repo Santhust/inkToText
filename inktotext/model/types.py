@@ -44,6 +44,11 @@ class Stroke:
     def __post_init__(self) -> None:
         self.base_width = min(100.0, max(0.1, float(self.base_width)))
 
+    def copy(self) -> "Stroke":
+        """Snapshot with the same id (Points are immutable, list is not)."""
+        return Stroke(points=list(self.points), color=self.color,
+                      base_width=self.base_width, id=self.id)
+
     def to_dict(self) -> dict:
         return {
             "id": self.id,

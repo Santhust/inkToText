@@ -25,7 +25,7 @@ python -m pytest -q       # model / lasso / JSON — no display needed
 | Pen | `P` | Line width follows pen pressure (mouse = mid pressure), scaled by the toolbar **Pen size** (`[` / `]` adjust it, 0.5–20 scene units at mid pressure). Each stroke keeps the size it was drawn with, so a fine pen at 100% zoom stays fine on the page |
 | Text | `T` | Click the page to type there (Enter = new line; `Esc`/`Ctrl+Enter`/click away finishes). Drag an existing box to move it, click it to edit. Uses the pen color + toolbar text size |
 | Eraser | `E` | Removes whole strokes touched. Also: the tablet's eraser end (if your pen has one), or hold the pen's barrel/side button while drawing to erase temporarily (button must be mapped to Right Click in your Wacom settings) |
-| Lasso | `L` | Loop around strokes; those with >50% of points inside get selected |
+| Lasso | `L` | Loop around strokes; those with >50% of points inside get selected. Drag inside the selection box to move it (typed text included); drag the handle above the box to rotate the strokes around its centre (Shift snaps to 15°; typed text stays put). `Esc` mid-drag cancels |
 | Pan | `H` | Or middle-drag, or hold Space and drag, in any tool |
 
 - **Ctrl+wheel** zooms at the cursor. **Ctrl+0** fits the page, **Ctrl+1** zooms to 100%. Plain wheel pans up/down; **Shift+wheel** pans left/right.
