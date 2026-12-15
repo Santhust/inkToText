@@ -183,6 +183,7 @@ class MainWindow(QMainWindow):
             app.installEventFilter(self)
         self._undo_stack.indexChanged.connect(self._on_stack_changed)
         QTimer.singleShot(0, self._canvas.fit_page)
+        QTimer.singleShot(0, self._restore_last_document)
 
     # ---------------------------------------------------------------- setup
     def _build_toolbar(self) -> None:
@@ -919,6 +920,29 @@ class MainWindow(QMainWindow):
             self, "Open page", "", "inkToText page (*.json);;All files (*)")
         if path_str:
             self._open_path(path_str)
+
+    def _restore_last_document(self) -> None:
+        """Startup reopen of the most recent file (top of Recents).
+
+        Silent counterpart to _open_path: no dialogs and no discard
+        prompt (nothing to discard yet). A missing/corrupt file is
+        dropped from Recents and reported in the status bar; no
+        fall-through to older entries.
+        """
+        if not self._settings.restore_last_file_on_startup:
+            return
+        if not self._recent_files:
+            return
+        path_str = self._recent_files[0]
+        try:
+            document = load_document(path_str)
+        except (OSError, ValueError):
+            self._remove_recent(path_str)
+            self.statusBar().showMessage(
+                f"Last opened file not available: {path_str} — "
+                "started with a new page", 8000)
+            return
+        self._open_document(document, Path(path_str))
 
     def _open_path(self, path_str: str) -> None:
         if not self._confirm_discard():

@@ -114,6 +114,15 @@ class PreferencesDialog(QDialog):
                                   8.0, 200.0, 1.0, 0)
         text_form.addRow("Default font size (new text boxes)", self._text_size)
 
+        # --- startup --------------------------------------------------------
+        startup_group = QGroupBox("Startup")
+        startup_form = QFormLayout(startup_group)
+        self._restore_last = QCheckBox(
+            "Reopen the last opened file on startup")
+        self._restore_last.setObjectName("restore_last_check")
+        self._restore_last.setChecked(settings.restore_last_file_on_startup)
+        startup_form.addRow(self._restore_last)
+
         # --- OCR ----------------------------------------------------------
         ocr = self._ocr
         ocr_group = QGroupBox("OCR (Convert to text)")
@@ -168,6 +177,7 @@ class PreferencesDialog(QDialog):
         layout.addWidget(render_group)
         layout.addWidget(pointer_group)
         layout.addWidget(text_group)
+        layout.addWidget(startup_group)
         layout.addWidget(ocr_group)
         layout.addWidget(buttons)
         self._sync_param_states()
@@ -193,6 +203,7 @@ class PreferencesDialog(QDialog):
         s.flatten_subdivisions = self._subdivisions.value()
         s.pointer_shape = self._pointer_shape.currentData()
         s.text_font_size = self._text_size.value()
+        s.restore_last_file_on_startup = self._restore_last.isChecked()
         s.validate()
         o = self._ocr
         o.provider = self._ocr_provider.currentData()

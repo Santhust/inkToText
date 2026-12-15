@@ -64,6 +64,9 @@ class StrokeSettings:
     # Default font size for new typed text blocks (scene units).
     text_font_size: float = 48.0
 
+    # Reopen the most recently opened/saved file on startup when set.
+    restore_last_file_on_startup: bool = True
+
     def validate(self) -> None:
         """Clamp everything to sane ranges; unknown enums fall back."""
         self.min_width = min(50.0, max(0.1, float(self.min_width)))
@@ -79,6 +82,8 @@ class StrokeSettings:
         self.default_pressure = min(1.0, max(0.0, float(self.default_pressure)))
         self.pointer_size_px = max(10, min(64, int(self.pointer_size_px)))
         self.text_font_size = min(200.0, max(8.0, float(self.text_font_size)))
+        self.restore_last_file_on_startup = bool(
+            self.restore_last_file_on_startup)
         if self.input_filter_kind not in FILTER_KINDS:
             self.input_filter_kind = "one_euro"
         if self.pointer_shape not in POINTER_SHAPES:
