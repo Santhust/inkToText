@@ -14,7 +14,8 @@ from PySide6.QtGui import (
     QBrush, QColor, QCursor, QMouseEvent, QPainter, QPen, QPolygonF, QTabletEvent, QUndoStack, QWheelEvent,
 )
 from PySide6.QtWidgets import (
-    QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene, QGraphicsView,
+    QApplication, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
+    QGraphicsView,
 )
 
 from inktotext.io.png_export import export_png as render_png_to_file
@@ -925,9 +926,32 @@ class CanvasView(QGraphicsView):
         else:
             super().mouseReleaseEvent(event)
 
+    def _wheel_pan_horizontal(self, event: QWheelEvent) -> None:
+        """Shift+wheel pans left/right with the same per-notch travel Qt
+        gives the vertical scrollbar (wheelScrollLines x singleStep).
+        Wheel up (positive delta) pans left, like vertical scroll-up."""
+        event.accept()
+        bar = self.horizontalScrollBar()
+        pixels = event.pixelDelta()
+        if pixels.y() != 0 or pixels.x() != 0:
+            amount = float(pixels.y() if pixels.y() != 0 else pixels.x())
+        else:
+            angle = event.angleDelta()
+            delta = float(angle.x() if angle.y() == 0 else angle.y())
+            app = QApplication.instance()
+            lines = app.wheelScrollLines() if app is not None else 3
+            amount = delta / 120.0 * lines * bar.singleStep()
+        if event.isInverted():
+            amount = -amount
+        bar.setValue(bar.value() - int(round(amount)))
+
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
-        if not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            super().wheelEvent(event)
+        modifiers = event.modifiers()
+        if not modifiers & Qt.KeyboardModifier.ControlModifier:
+            if modifiers & Qt.KeyboardModifier.ShiftModifier:
+                self._wheel_pan_horizontal(event)
+            else:
+                super().wheelEvent(event)
             return
         event.accept()
         factor = 1.0015 ** event.angleDelta().y()

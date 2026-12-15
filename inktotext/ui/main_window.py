@@ -76,6 +76,7 @@ SHORTCUTS = [
     ("Hold Space + drag", "Pan canvas temporarily"),
     ("Middle-drag", "Pan canvas"),
     ("Ctrl + wheel", "Zoom at cursor"),
+    ("Shift + wheel", "Pan left / right"),
     ("Ctrl+0", "Fit page to window"),
     ("Ctrl+1", "Zoom to 100%"),
     ("Ctrl+Z", "Undo"),
