@@ -149,6 +149,13 @@ class CanvasView(QGraphicsView):
         # editing), so no editor can linger focused under another tool.
         self._commit_text_edit()
         self._text_drag = None
+        # Defensive: clear editor state from any item that still holds
+        # scene focus without an active edit session, so it cannot
+        # swallow letter keys under the new tool.
+        focused = self._scene.focusItem()
+        if isinstance(focused, TextItem) and focused is not self._editing_item:
+            focused.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+            focused.clearFocus()
         self._tool = tool
         if tool is Tool.PEN:
             s = self._settings
@@ -211,6 +218,14 @@ class CanvasView(QGraphicsView):
 
     def fit_page(self) -> None:
         self.fitInView(self._page_rect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self.zoom_changed.emit(self._scale())
+
+    def zoom_to_100_percent(self) -> None:
+        """100% zoom: 1 scene unit per view pixel, keeping the current
+        view centre fixed so the page doesn't jump to its origin."""
+        center = self.mapToScene(self.viewport().rect().center())
+        self.resetTransform()
+        self.centerOn(center)
         self.zoom_changed.emit(self._scale())
 
     def delete_selection(self) -> None:

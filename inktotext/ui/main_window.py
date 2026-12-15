@@ -6,13 +6,14 @@ from __future__ import annotations
 from dataclasses import fields
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap, QUndoStack
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import (
-    QApplication, QColorDialog, QDialog, QDockWidget, QFileDialog, QLabel,
-    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
-    QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QApplication, QColorDialog, QDialog, QDockWidget,
+    QFileDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QPlainTextEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
+    QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from inktotext.io.page_io import load_document, save_document
@@ -42,6 +43,15 @@ _TOOL_ACTIONS = [
     ("Pan", Tool.PAN, "H"),
 ]
 
+# Single-letter tool keys, matched by key code in the app event filter.
+_TOOL_KEYS = {
+    Qt.Key.Key_P: Tool.PEN,
+    Qt.Key.Key_T: Tool.TEXT,
+    Qt.Key.Key_E: Tool.ERASER,
+    Qt.Key.Key_L: Tool.LASSO,
+    Qt.Key.Key_H: Tool.PAN,
+}
+
 # Fixed writing palette: inks that read well on white paper.
 PEN_COLORS = [
     ("Ink Black", "#111111"),
@@ -65,6 +75,7 @@ SHORTCUTS = [
     ("Middle-drag", "Pan canvas"),
     ("Ctrl + wheel", "Zoom at cursor"),
     ("Ctrl+0", "Fit page to window"),
+    ("Ctrl+1", "Zoom to 100%"),
     ("Ctrl+Z", "Undo"),
     ("Ctrl+Shift+Z / Ctrl+Y", "Redo"),
     ("Del", "Delete lasso selection"),
@@ -153,6 +164,14 @@ class MainWindow(QMainWindow):
         self._canvas.zoom_changed.connect(
             lambda s: self.statusBar().showMessage(f"Zoom {s:.0%}"))
         self._canvas.set_tool(Tool.PEN)
+        # Single-letter tool shortcuts via QAction only fire when the
+        # focused widget ignores the key; the text-size spinbox, toolbar
+        # buttons and a focused text item all swallow letters, leaving
+        # P/T/E/L/H dead while mouse clicks still work. An app-level
+        # filter (below) handles them before delivery instead.
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         self._undo_stack.indexChanged.connect(self._on_stack_changed)
         QTimer.singleShot(0, self._canvas.fit_page)
 
@@ -216,6 +235,8 @@ class MainWindow(QMainWindow):
             edit_menu.addAction(self._ocr_action)
         edit_menu.addSeparator()
         edit_menu.addAction(self._action("Zoom to fit", "Ctrl+0", self._canvas.fit_page))
+        edit_menu.addAction(self._action(
+            "Zoom to 100%", "Ctrl+1", self._canvas.zoom_to_100_percent))
         edit_menu.addSeparator()
         edit_menu.addAction(self._action(
             "Preferences…", "Ctrl+,", self._open_preferences))
@@ -384,6 +405,49 @@ class MainWindow(QMainWindow):
         self._settings.text_font_size = float(value)
         self._canvas.set_text_font_size(float(value))
         self._save_stroke_settings()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 (Qt name)
+        """Handle P/T/E/L/H tool keys before the focused widget sees them.
+
+        Single-letter QAction shortcuts are suppressed whenever the
+        focused widget accepts the key (spinbox, toolbar button, a
+        graphics text item), which made the tool keys appear dead.
+        Letters still go to real text fields (OCR results, line edits)
+        and to the text box being edited; keys in other windows
+        (Preferences, dialogs) are left alone.
+        """
+        if event.type() != QEvent.Type.KeyPress or event.isAutoRepeat():
+            return False
+        tool = _TOOL_KEYS.get(event.key())
+        if tool is None:
+            return False
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier
+                                | Qt.KeyboardModifier.AltModifier
+                                | Qt.KeyboardModifier.MetaModifier):
+            return False  # Ctrl+T etc. belong to their own actions
+        if self._canvas.is_text_editing:
+            return False
+        focus = QApplication.focusWidget()
+        if focus is not None and focus.window() is not self:
+            return False  # modal dialog / other window: leave its keys alone
+        if self._in_text_field():
+            return False
+        self._canvas.set_tool(tool)
+        action = self._tool_actions.get(tool)
+        if action is not None:
+            action.setChecked(True)
+        event.accept()
+        return True
+
+    def _in_text_field(self) -> bool:
+        widget = QApplication.focusWidget()
+        while widget is not None:
+            if isinstance(widget, QAbstractSpinBox):
+                return False  # letters are meaningless in a spinbox
+            if isinstance(widget, (QLineEdit, QPlainTextEdit, QTextEdit)):
+                return True
+            widget = widget.parentWidget()
+        return False
 
     def _on_text_editing_changed(self, editing: bool) -> None:
         # While typing, single-letter tool shortcuts and doc undo/redo must
