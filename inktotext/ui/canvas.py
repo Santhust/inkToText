@@ -579,6 +579,11 @@ class CanvasView(QGraphicsView):
     def _page_rect(self) -> QRectF:
         return QRectF(0, 0, self._page.width, self._page.height)
 
+    def _page_contains(self, point: Point) -> bool:
+        """Return True if *point* lies inside the page rect (0,0,w,h)."""
+        rect = self._page_rect()
+        return rect.contains(point.x, point.y)
+
     def _rebuild_scene(self) -> None:
         self._scene.clear()
         self._items.clear()
@@ -745,6 +750,9 @@ class CanvasView(QGraphicsView):
         """Start a selection move/rotate drag when the press lands on the
         handle or inside the selection box. False -> caller starts a
         new marquee (lasso / rect / ellipse)."""
+        # Gate selection to the page rect; ignore presses outside.
+        if not self._page_contains(point):
+            return False
         if self._tool not in SELECT_TOOLS or not self._selected or self._editing_item is not None:
             return False
         rect = self._selection_rect()
@@ -786,18 +794,27 @@ class CanvasView(QGraphicsView):
                 return True
             drag["moved"] = True
             drag["dx"], drag["dy"] = dx, dy
+            page_rect = self._page_rect()
             for sid in drag["strokes"]:
                 if item := self._items.get(sid):
-                    item.setPos(dx, dy)
+                    new_x = max(page_rect.left(), min(dx, page_rect.right()))
+                    new_y = max(page_rect.top(), min(dy, page_rect.bottom()))
+                    item.setPos(new_x, new_y)
             for tid, orig in drag["texts"].items():
                 if titem := self._text_items.get(tid):
-                    titem.setPos(orig.x + dx, orig.y + dy)
+                    new_x = max(page_rect.left(), min(orig.x + dx, page_rect.right()))
+                    new_y = max(page_rect.top(), min(orig.y + dy, page_rect.bottom()))
+                    titem.setPos(new_x, new_y)
             for iid, orig in drag.get("images", {}).items():
                 if iitem := self._image_items.get(iid):
-                    iitem.setPos(orig.x + dx, orig.y + dy)
+                    new_x = max(page_rect.left(), min(orig.x + dx, page_rect.right()))
+                    new_y = max(page_rect.top(), min(orig.y + dy, page_rect.bottom()))
+                    iitem.setPos(new_x, new_y)
             for overlay in (self._sel_box_item, self._sel_handle_item):
                 if overlay is not None:
-                    overlay.setPos(dx, dy)
+                    new_x = max(page_rect.left(), min(dx, page_rect.right()))
+                    new_y = max(page_rect.top(), min(dy, page_rect.bottom()))
+                    overlay.setPos(new_x, new_y)
         else:  # rotate
             cx, cy = drag["center"]
             angle = math.degrees(math.atan2(point.y - cy, point.x - cx)) \
@@ -1026,6 +1043,9 @@ class CanvasView(QGraphicsView):
 
     def _text_press(self, point: Point, source: str) -> bool:
         """Text-tool press. Returns True if handled."""
+        # Gate text creation to the page rect; ignore clicks in the grey area.
+        if not self._page_contains(point):
+            return False
         if self._editing_item is not None:
             if self._editing_item.sceneBoundingRect().contains(point.x, point.y):
                 return False  # let the editor place the caret (super())
@@ -1060,6 +1080,12 @@ class CanvasView(QGraphicsView):
         if not drag["moved"] and dx * dx + dy * dy < 16.0:
             return True
         drag["moved"] = True
+        # Keep the text block within the page rect.
+        rect = self._page_rect()
+        item: TextItem = drag["item"]
+        new_x = max(rect.left(), min(drag["ox"] + dx, rect.right()))
+        new_y = max(rect.top(), min(drag["oy"] + dy, rect.bottom()))
+        item.setPos(new_x, new_y)
         item: TextItem = drag["item"]
         item.setPos(drag["ox"] + dx, drag["oy"] + dy)
         return True
@@ -1220,6 +1246,16 @@ class CanvasView(QGraphicsView):
             self._update_shape_item(first)
 
     def _continue(self, point: Point) -> None:
+        # Gate points to the page rect; ignore points outside while a tool mode is active.
+        if not self._page_contains(point):
+            # If the stroke was already started inside, just stop adding points;
+            # the stroke may resume when the pen re-enters the page.
+            if self._mode is Tool.PEN and self._building is not None:
+                return
+            # For other modes, simply ignore the out-of-page point.
+            if self._mode is Tool.ERASER                     or self._mode is Tool.LASSO                     or self._mode in SELECT_TOOLS:
+                return
+            # mode is None or something else — fall through (should not happen here)
         if self._mode is Tool.PEN and self._building is not None:
             self._pen_events_seen += 1
             self._last_raw_point = point  # remember pre-filter sample for flush
@@ -1495,6 +1531,10 @@ class CanvasView(QGraphicsView):
         if event.type() == event.Type.TabletPress and self._mode is None and not self._panning:
             if pen_entered:  # pen touched down right after (re)entering
                 self._tablet_entry_cursor(self._event_global_pos(event))
+            # Gate pen/eraser/text/selection to the page rect; ignore presses outside.
+            if self._tool is not Tool.PAN and not self._page_contains(point):
+                event.accept()
+                return
             if not eraser_tip and not barrel_held and self._tool in SELECT_TOOLS \
                     and self._sel_press(point, "tablet"):
                 pass  # selection move/rotate drag started; moves follow below
@@ -1568,6 +1608,10 @@ class CanvasView(QGraphicsView):
             event.accept()
             return
         point = self._to_point(event.position(), MOUSE_PRESSURE, int(event.timestamp()))
+        # Gate pen/eraser/text/selection to the page rect; ignore presses outside.
+        if self._tool is not Tool.PAN and not self._page_contains(point):
+            event.accept()
+            return
         if self._tool is Tool.TEXT:
             if not self._text_press(point, "mouse"):
                 super().mousePressEvent(event)  # caret placement in editor
