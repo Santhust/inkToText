@@ -23,9 +23,10 @@ from PySide6.QtWidgets import (
 from inktotext.io.pdf_export import export_pdf as render_pdf_to_file
 from inktotext.io.png_export import export_png as render_png_to_file
 from inktotext.model.geometry import point_in_polygon, point_in_rect_expanded, points_bounds, rotate_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
-from inktotext.model.types import Page, Point, Stroke, TextBlock
-from inktotext.ui.commands import AddStrokeCommand, AddTextCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateStrokesCommand, UpdateTextCommand
+from inktotext.model.types import ImageBlock, Page, Point, Stroke, TextBlock
+from inktotext.ui.commands import AddImageCommand, AddStrokeCommand, AddTextCommand, RemoveImagesCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateImageCommand, UpdateStrokesCommand, UpdateTextCommand
 from inktotext.ui.cursor import make_eraser_cursor, make_pointer_cursor
+from inktotext.ui.image_item import ImageItem
 from inktotext.ui.input_filter import EMAFilter2D, OneEuroFilter2D, PassthroughFilter
 from inktotext.ui.stroke_item import StrokeItem
 from inktotext.ui.text_item import TextItem
@@ -60,6 +61,7 @@ class CanvasView(QGraphicsView):
     zoom_changed = Signal(float)
     selection_changed = Signal(int)  # selected element (stroke+text) count
     text_editing_changed = Signal(bool)  # True while a text box is being edited
+    image_edit_requested = Signal(str)  # ImageBlock id, on double-click
 
     def __init__(self, undo_stack: QUndoStack, parent=None,
                  settings: StrokeSettings | None = None) -> None:
@@ -86,6 +88,7 @@ class CanvasView(QGraphicsView):
         self._cursor_force_pending = False  # set on leave/focus-out/proximity-out
         self._items: dict[str, StrokeItem] = {}
         self._text_items: dict[str, TextItem] = {}
+        self._image_items: dict[str, ImageItem] = {}
         self._selected: set[str] = set()
         self._text_font_size: float = float(self._settings.text_font_size)
         # typed-text edit/drag state (mutually exclusive with stroke _mode)
@@ -105,6 +108,7 @@ class CanvasView(QGraphicsView):
         self._resumed_after_barrel = False
         self._erasing: dict[str, Stroke] | None = None
         self._erasing_texts: dict[str, TextBlock] = {}
+        self._erasing_images: dict[str, ImageBlock] = {}
         self._barrel_erasing = False  # erase session started via pen barrel button
         self._lasso_points: list[Point] = []
         self._lasso_item: QGraphicsPolygonItem | None = None
@@ -377,6 +381,9 @@ class CanvasView(QGraphicsView):
     def selected_texts(self) -> list[TextBlock]:
         return [t for t in self._page.texts if t.id in self._selected]
 
+    def selected_images(self) -> list[ImageBlock]:
+        return [i for i in self._page.images if i.id in self._selected]
+
     def set_page(self, page: Page) -> None:
         self._commit_text_edit()
         if self._selected:
@@ -407,7 +414,9 @@ class CanvasView(QGraphicsView):
         strokes = [s for s in strokes if s is not None]
         texts = [self._page.get_text(tid) for tid in self._selected]
         texts = [t for t in texts if t is not None]
-        if not strokes and not texts:
+        images = [self._page.get_image(iid) for iid in self._selected]
+        images = [i for i in images if i is not None]
+        if not strokes and not texts and not images:
             return
         self._selected.clear()
         self.selection_changed.emit(0)
@@ -421,6 +430,10 @@ class CanvasView(QGraphicsView):
         if texts:
             commands.append(RemoveTextsCommand(
                 self._page, texts, self._on_text_added, self._on_text_removed,
+                "Delete selection"))
+        if images:
+            commands.append(RemoveImagesCommand(
+                self._page, images, self._on_image_added, self._on_image_removed,
                 "Delete selection"))
         if len(commands) == 1:
             stack.push(commands[0])
@@ -451,6 +464,44 @@ class CanvasView(QGraphicsView):
         self._apply_selection({block.id})
         return True
 
+    def place_ocr_blocks(self, text_blocks: list[TextBlock],
+                         image_blocks: list[ImageBlock],
+                         remove_stroke_ids: list[str] | None = None,
+                         label: str = "Insert recognized text") -> bool:
+        """Insert OCR text/image blocks as one undo macro, optionally
+        removing the source strokes first (replace-in-place). False
+        when a stroke to remove is no longer on the page."""
+        remove_stroke_ids = remove_stroke_ids or []
+        strokes = [self._page.get_stroke(sid) for sid in remove_stroke_ids]
+        if any(s is None for s in strokes):
+            return False
+        if not text_blocks and not image_blocks and not strokes:
+            return False
+        self._commit_text_edit()
+        self._sel_cancel()
+        stack = self._undo_stack
+        stack.beginMacro(label)
+        if strokes:
+            stack.push(RemoveStrokesCommand(
+                self._page, strokes, self._on_stroke_added,
+                self._on_stroke_removed, label))
+        for block in text_blocks:
+            stack.push(AddTextCommand(
+                self._page, block, self._on_text_added, self._on_text_removed))
+        for block in image_blocks:
+            stack.push(AddImageCommand(
+                self._page, block, self._on_image_added, self._on_image_removed))
+        stack.endMacro()
+        placed = {b.id for b in text_blocks} | {b.id for b in image_blocks}
+        if placed:
+            self._apply_selection(placed)
+        return True
+
+    def update_image_block(self, before: ImageBlock, after: ImageBlock) -> None:
+        """Apply a re-edit (e.g. new LaTeX) as one undo step."""
+        self._undo_stack.push(UpdateImageCommand(
+            self._page, before, after, self._on_image_changed))
+
     @contextmanager
     def _without_selection_chrome(self):
         """Hide selection highlights/overlay for the duration of an export."""
@@ -460,6 +511,8 @@ class CanvasView(QGraphicsView):
                 item.set_highlighted(False)
             if titem := self._text_items.get(sid):
                 titem.set_highlighted(False)
+            if iitem := self._image_items.get(sid):
+                iitem.set_highlighted(False)
         overlay = [i for i in (self._sel_box_item, self._sel_handle_item)
                    if i is not None]
         for item in overlay:  # selection chrome must not leak into export
@@ -507,6 +560,10 @@ class CanvasView(QGraphicsView):
                 item = TextItem(block, page.width, highlighted=False)
                 item.setZValue(1)
                 scene.addItem(item)
+            for block in page.images:
+                item = ImageItem(block, highlighted=False)
+                item.setZValue(1)
+                scene.addItem(item)
             scenes.append((scene, rect))
         render_pdf_to_file(scenes, path)
 
@@ -518,6 +575,7 @@ class CanvasView(QGraphicsView):
         self._scene.clear()
         self._items.clear()
         self._text_items.clear()
+        self._image_items.clear()
         rect = QGraphicsRectItem(self._page_rect())
         rect.setBrush(QBrush(QColor("white")))
         pen = QPen(QColor(0x333333))
@@ -529,6 +587,8 @@ class CanvasView(QGraphicsView):
             self._on_stroke_added(stroke)
         for block in self._page.texts:
             self._on_text_added(block)
+        for block in self._page.images:
+            self._on_image_added(block)
 
     # ------------------------------------------------------------- settings
     def _make_input_filter(self):
@@ -585,12 +645,18 @@ class CanvasView(QGraphicsView):
                 item.set_highlighted(False)
             if titem := self._text_items.get(sid):
                 titem.set_highlighted(False)
+            if iitem := self._image_items.get(sid):
+                iitem.set_highlighted(False)
         self._selected = set(new_selected)
         for sid in self._selected:
             if item := self._items.get(sid):
                 item.set_highlighted(True)
             if titem := self._text_items.get(sid):
                 titem.set_highlighted(True)
+            if iitem := self._image_items.get(sid):
+                iitem.set_highlighted(True)
+            if iitem := self._image_items.get(sid):
+                iitem.set_highlighted(True)
         self.selection_changed.emit(len(self._selected))
         self._sync_selection_overlay()
 
@@ -618,6 +684,10 @@ class CanvasView(QGraphicsView):
             rect = r if rect is None else rect.united(r)
         for block in self.selected_texts():
             if item := self._text_items.get(block.id):
+                r = item.sceneBoundingRect()
+                rect = r if rect is None else rect.united(r)
+        for block in self.selected_images():
+            if item := self._image_items.get(block.id):
                 r = item.sceneBoundingRect()
                 rect = r if rect is None else rect.united(r)
         if rect is None:
@@ -688,6 +758,7 @@ class CanvasView(QGraphicsView):
             "kind": kind, "source": source, "start": point,
             "strokes": {s.id: s.copy() for s in self.selected_strokes()},
             "texts": {t.id: t.copy() for t in self.selected_texts()},
+            "images": {i.id: i.copy() for i in self.selected_images()},
             "center": (center.x(), center.y()),
             "start_angle": math.degrees(math.atan2(point.y - center.y(),
                                                    point.x - center.x())),
@@ -712,6 +783,9 @@ class CanvasView(QGraphicsView):
             for tid, orig in drag["texts"].items():
                 if titem := self._text_items.get(tid):
                     titem.setPos(orig.x + dx, orig.y + dy)
+            for iid, orig in drag.get("images", {}).items():
+                if iitem := self._image_items.get(iid):
+                    iitem.setPos(orig.x + dx, orig.y + dy)
             for overlay in (self._sel_box_item, self._sel_handle_item):
                 if overlay is not None:
                     overlay.setPos(dx, dy)
@@ -744,6 +818,9 @@ class CanvasView(QGraphicsView):
         for tid, orig in drag["texts"].items():
             if titem := self._text_items.get(tid):
                 titem.setPos(orig.x, orig.y)
+        for iid, orig in drag.get("images", {}).items():
+            if iitem := self._image_items.get(iid):
+                iitem.setPos(orig.x, orig.y)
         for overlay in (self._sel_box_item, self._sel_handle_item):
             if overlay is not None:
                 overlay.setPos(0.0, 0.0)
@@ -785,6 +862,11 @@ class CanvasView(QGraphicsView):
                     moved.x, moved.y = orig.x + dx, orig.y + dy
                     commands.append(UpdateTextCommand(
                         self._page, orig.copy(), moved, self._on_text_changed))
+                for orig in drag.get("images", {}).values():
+                    moved = orig.copy()
+                    moved.x, moved.y = orig.x + dx, orig.y + dy
+                    commands.append(UpdateImageCommand(
+                        self._page, orig.copy(), moved, self._on_image_changed))
                 label = "Move selection"
             else:
                 cx, cy = drag["center"]
@@ -833,6 +915,39 @@ class CanvasView(QGraphicsView):
     def _on_text_changed(self, block: TextBlock) -> None:
         if item := self._text_items.get(block.id):
             item.sync_from_block()
+
+    def _on_image_added(self, block: ImageBlock) -> None:
+        if item := self._image_items.get(block.id):
+            item.sync_from_block()
+            return
+        item = ImageItem(block, highlighted=block.id in self._selected)
+        item.setZValue(1)
+        self._image_items[block.id] = item
+        self._scene.addItem(item)
+
+    def _on_image_removed(self, block: ImageBlock) -> None:
+        if item := self._image_items.pop(block.id, None):
+            self._scene.removeItem(item)
+
+    def _on_image_changed(self, block: ImageBlock) -> None:
+        if item := self._image_items.get(block.id):
+            item._latex_key = None
+            item.sync_from_block()
+
+    def _image_at(self, point: Point) -> ImageItem | None:
+        for item in reversed(list(self._image_items.values())):
+            if item.sceneBoundingRect().contains(point.x, point.y):
+                return item
+        return None
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        scene_pos = self.mapToScene(event.pos())
+        item = self._image_at(Point(scene_pos.x(), scene_pos.y()))
+        if item is not None:
+            self.image_edit_requested.emit(item.block_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def _text_at(self, point: Point) -> TextItem | None:
         for item in reversed(list(self._text_items.values())):
@@ -1013,6 +1128,7 @@ class CanvasView(QGraphicsView):
         self._barrel_erasing = via_barrel
         self._erasing = {}
         self._erasing_texts = {}
+        self._erasing_images = {}
         self._erase_at(point)
 
     def _discard_building(self) -> None:
@@ -1023,9 +1139,11 @@ class CanvasView(QGraphicsView):
     def _commit_erase(self) -> None:
         touched = list((self._erasing or {}).values())
         touched_texts = list(self._erasing_texts.values())
+        touched_images = list(self._erasing_images.values())
         self._erasing = None
         self._erasing_texts = {}
-        if touched or touched_texts:
+        self._erasing_images = {}
+        if touched or touched_texts or touched_images:
             logger.debug("erase commit: touched=%d texts=%d via_barrel=%s source=%s",
                          len(touched), len(touched_texts),
                          self._barrel_erasing, self._input_source)
@@ -1040,6 +1158,12 @@ class CanvasView(QGraphicsView):
                 commands.append(RemoveTextsCommand(
                     self._page, touched_texts, self._on_text_added,
                     self._on_text_removed, "Erase text"))
+            if touched_images:
+                for block in touched_images:
+                    self._selected.discard(block.id)
+                commands.append(RemoveImagesCommand(
+                    self._page, touched_images, self._on_image_added,
+                    self._on_image_removed, "Erase image"))
             if len(commands) == 1:
                 self._undo_stack.push(commands[0])
             else:
@@ -1048,7 +1172,7 @@ class CanvasView(QGraphicsView):
                 for cmd in commands:
                     stack.push(cmd)
                 stack.endMacro()
-            if touched_texts:
+            if touched_texts or touched_images:
                 self.selection_changed.emit(len(self._selected))
         self._sync_selection_overlay()
         self._barrel_erasing = False
@@ -1154,6 +1278,13 @@ class CanvasView(QGraphicsView):
                 center = item.sceneBoundingRect().center()
                 if point_in_polygon(Point(center.x(), center.y()), self._lasso_points):
                     selected.add(block.id)
+            for block in self._page.images:
+                item = self._image_items.get(block.id)
+                if item is None:
+                    continue
+                center = item.sceneBoundingRect().center()
+                if point_in_polygon(Point(center.x(), center.y()), self._lasso_points):
+                    selected.add(block.id)
             self._lasso_points = []
             self._apply_selection(selected)
         self._mode, self._input_source = None, None
@@ -1168,6 +1299,7 @@ class CanvasView(QGraphicsView):
         self._building = self._live_item = None
         self._erasing = None
         self._erasing_texts = {}
+        self._erasing_images = {}
         self._barrel_erasing = False
         self._resumed_after_barrel = False
         self._last_raw_point = None
@@ -1207,6 +1339,18 @@ class CanvasView(QGraphicsView):
                                       radius):
                 self._erasing_texts[block.id] = block
                 self._on_text_removed(block)  # visual only; committed on release
+        for block in list(self._page.images):
+            if block.id in self._erasing_images:
+                continue
+            item = self._image_items.get(block.id)
+            if item is None:
+                continue
+            rect = item.sceneBoundingRect()
+            if point_in_rect_expanded(point, rect.center().x(), rect.center().y(),
+                                      rect.width() / 2.0, rect.height() / 2.0,
+                                      radius):
+                self._erasing_images[block.id] = block
+                self._on_image_removed(block)  # visual only; committed on release
 
     # -- panning ------------------------------------------------------------
     def _begin_pan(self, view_pos: QPointF) -> None:

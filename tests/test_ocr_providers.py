@@ -26,7 +26,13 @@ PNG = b"\x89PNG\r\n\x1a\nfake"
 
 # ---------------------------------------------------------------- fake SDKs
 
-def _fake_genai(monkeypatch, captured, response_text="hello\nworld", exc=None):
+def _fake_genai(monkeypatch, captured, response_text=None, exc=None):
+    if response_text is None:
+        response_text = (
+            '{"blocks":['
+            '{"type":"text","content":"hello","latex":"","rows":[],"display":false},'
+            '{"type":"math","content":"","latex":"x^2","rows":[],"display":true}'
+            ']}')
     genai = pytypes.ModuleType("google.genai")
     errors = pytypes.ModuleType("google.genai.errors")
 
@@ -48,13 +54,20 @@ def _fake_genai(monkeypatch, captured, response_text="hello\nworld", exc=None):
             captured["part"] = (data, mime_type)
             return ("part", data, mime_type)
 
+    class GenerateContentConfig:
+        def __init__(self, response_mime_type=None, response_schema=None):
+            self.response_mime_type = response_mime_type
+            self.response_schema = response_schema
+
     types_mod.HttpOptions = HttpOptions
     types_mod.Part = Part
+    types_mod.GenerateContentConfig = GenerateContentConfig
 
     class Models:
-        def generate_content(self, model, contents):
+        def generate_content(self, model, contents, config=None):
             captured["model"] = model
             captured["contents"] = contents
+            captured["config"] = config
             if captured.get("raise_exc") is not None:
                 raise captured["raise_exc"]
             if exc is not None:
@@ -163,13 +176,25 @@ def test_gemini_happy_path(monkeypatch):
     _fake_genai(monkeypatch, captured)
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setenv("INKTOTEXT_GEMINI_MODEL", "gemini-test")
-    text = GeminiProvider(OcrSettings(timeout_s=12)).transcribe(PNG)
-    assert text == "hello\nworld"
+    blocks = GeminiProvider(OcrSettings(timeout_s=12)).transcribe(PNG)
+    assert [(b.type, b.content, b.latex, b.display) for b in blocks] == [
+        ("text", "hello", "", False), ("math", "", "x^2", True)]
     assert captured["model"] == "gemini-test"
     assert captured["api_key"] == "test-key"
     assert captured["timeout"] == 12000
     assert captured["contents"][0] == OCR_PROMPT
     assert captured["part"] == (PNG, "image/png")
+    assert captured["config"].response_mime_type == "application/json"
+    assert captured["config"].response_schema["required"] == ["blocks"]
+
+
+def test_gemini_parse_failure_falls_back_to_plain_text(monkeypatch):
+    captured = {}
+    _fake_genai(monkeypatch, captured, response_text="just some prose")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    blocks = GeminiProvider().transcribe(PNG)
+    assert len(blocks) == 1
+    assert blocks[0].type == "text" and blocks[0].content == "just some prose"
 
 
 def test_gemini_api_error_mapped(monkeypatch):
@@ -199,19 +224,42 @@ def test_openai_missing_key(monkeypatch):
 
 def test_openai_happy_path(monkeypatch):
     captured = {}
-    _fake_openai(monkeypatch, captured)
+    _fake_openai(monkeypatch, captured,
+                 content='{"blocks":[{"type":"text","content":"hi there",'
+                         '"latex":"","rows":[],"display":false}]}')
     monkeypatch.setenv("OPENAI_API_KEY", "k")
     provider = OpenAICompatibleProvider(
         OcrSettings(openai_model="vision-1", openai_base_url="http://host/v1",
                     timeout_s=9))
     assert provider.name == "OpenAI-compatible"
     assert provider.model_name == "vision-1"
-    assert provider.transcribe(PNG) == "hi there"
+    blocks = provider.transcribe(PNG)
+    assert len(blocks) == 1 and blocks[0].type == "text"
+    assert blocks[0].content == "hi there"
     assert captured["base_url"] == "http://host/v1"
     assert captured["timeout"] == 9
     content = captured["messages"][0]["content"]
-    assert content[0]["text"] == OCR_PROMPT
+    assert content[0]["text"].startswith(OCR_PROMPT)
+    assert '"blocks"' in content[0]["text"]  # schema described in prompt
     assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_openai_plain_text_fallback_and_fences(monkeypatch):
+    captured = {}
+    _fake_openai(monkeypatch, captured, content="plain prose")
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    provider = OpenAICompatibleProvider(OcrSettings(openai_model="m"))
+    blocks = provider.transcribe(PNG)
+    assert len(blocks) == 1 and blocks[0].type == "text"
+    assert blocks[0].content == "plain prose"
+
+    captured2 = {}
+    _fake_openai(monkeypatch, captured2,
+                 content='```json\n{"blocks":[{"type":"math","content":"",'
+                         '"latex":"e=mc^2","rows":[],"display":false}]}\n```')
+    blocks2 = provider.transcribe(PNG)
+    assert len(blocks2) == 1 and blocks2[0].type == "math"
+    assert blocks2[0].latex == "e=mc^2"
 
 
 def test_openai_timeout_mapped(monkeypatch):
@@ -222,6 +270,24 @@ def test_openai_timeout_mapped(monkeypatch):
     provider = OpenAICompatibleProvider(OcrSettings(openai_model="m"))
     with pytest.raises(OCRTimeoutError):
         provider.transcribe(PNG)
+
+
+def test_parse_blocks_validation():
+    from inktotext.ocr.base import blocks_to_plain_text, parse_blocks
+    assert parse_blocks("") is None
+    assert parse_blocks("not json") is None
+    assert parse_blocks('{"nope": []}') is None
+    blocks = parse_blocks(
+        '{"blocks":['
+        '{"type":"weird","content":"kept as text"},'
+        '{"type":"math","latex":"  "},'
+        '{"type":"table","rows":[[1, 2], ["a"]], "content": 5},'
+        '{"type":"empty"}]}')
+    assert blocks is not None
+    assert blocks[0].type == "text" and blocks[0].content == "kept as text"
+    assert blocks[1].type == "table" and blocks[1].rows == [["1", "2"], ["a"]]
+    assert len(blocks) == 2  # empty math / empty blocks dropped
+    assert blocks_to_plain_text(blocks) == "kept as text\n1\t2\na"
 
 
 def test_openai_list_content():

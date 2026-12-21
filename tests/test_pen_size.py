@@ -85,8 +85,8 @@ def test_new_files_keep_deliberate_size_including_4():
         "pages": [{"strokes": [{"base_width": 4.0, "points": [[0, 0, 0.5, 0]]}]}],
     })
     assert doc.pages[0].strokes[0].base_width == 4.0
-    assert page.to_dict()["version"] == 3
-    assert doc.to_dict()["version"] == 4
+    assert page.to_dict()["version"] == 4
+    assert doc.to_dict()["version"] == 5
 
 
 def test_stroke_base_width_clamped():

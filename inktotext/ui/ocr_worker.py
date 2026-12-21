@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 
 class OCRWorker(QObject):
-    finished = Signal(str)
+    finished = Signal(list)
     failed = Signal(str)
 
     def __init__(self, provider: OCRProvider, png_bytes: bytes,
@@ -23,11 +23,11 @@ class OCRWorker(QObject):
     @Slot()
     def run(self) -> None:
         try:
-            text = self._provider.transcribe(self._png_bytes)
+            blocks = self._provider.transcribe(self._png_bytes)
         except OCRProviderError as exc:
             self.failed.emit(str(exc))
         except Exception as exc:  # safety net: never crash the UI thread
             logger.exception("OCR worker failed unexpectedly")
             self.failed.emit(f"OCR failed unexpectedly: {exc}")
         else:
-            self.finished.emit(text)
+            self.finished.emit(blocks)

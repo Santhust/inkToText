@@ -4,9 +4,10 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 
-SCHEMA_VERSION = 3        # single-page files (2 adds typed text blocks;
-                          # 3 makes Stroke.base_width the real per-stroke pen size)
-DOCUMENT_SCHEMA_VERSION = 4  # multi-page files
+SCHEMA_VERSION = 4        # single-page files (2 adds typed text blocks;
+                          # 3 makes Stroke.base_width the real per-stroke pen size;
+                          # 4 adds ImageBlocks with metadata, e.g. math LaTeX)
+DOCUMENT_SCHEMA_VERSION = 5  # multi-page files
 DEFAULT_PAGE_WIDTH = 2480   # A4 portrait at ~150 DPI (scene units)
 DEFAULT_PAGE_HEIGHT = 3508
 DEFAULT_TEXT_FONT_SIZE = 48.0  # scene units (~12pt at 150 DPI)
@@ -123,11 +124,60 @@ class TextBlock:
 
 
 @dataclass
+class ImageBlock:
+    """An image placed on the page (e.g. rendered math). x/y is its
+    top-left origin and width/height its size, in scene units. The
+    image bytes are NOT stored: the item is re-rendered from
+    ``metadata`` on load — for math, ``metadata["latex"]`` (and
+    ``metadata["display"]``) let it be re-edited and re-rendered."""
+    x: float = 0.0
+    y: float = 0.0
+    width: float = 0.0
+    height: float = 0.0
+    metadata: dict = field(default_factory=dict)
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    def __post_init__(self) -> None:
+        for name in ("x", "y", "width", "height"):
+            object.__setattr__(self, name, max(0.0, float(getattr(self, name))))
+        if not isinstance(self.metadata, dict):
+            self.metadata = {}
+
+    def copy(self) -> "ImageBlock":
+        return ImageBlock(x=self.x, y=self.y, width=self.width,
+                          height=self.height,
+                          metadata=dict(self.metadata), id=self.id)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ImageBlock":
+        meta = data.get("metadata")
+        return cls(
+            x=float(data.get("x", 0.0)),
+            y=float(data.get("y", 0.0)),
+            width=float(data.get("width", 0.0)),
+            height=float(data.get("height", 0.0)),
+            metadata=dict(meta) if isinstance(meta, dict) else {},
+            id=data.get("id") or uuid.uuid4().hex,
+        )
+
+
+@dataclass
 class Page:
     width: float = DEFAULT_PAGE_WIDTH
     height: float = DEFAULT_PAGE_HEIGHT
     strokes: list[Stroke] = field(default_factory=list)
     texts: list[TextBlock] = field(default_factory=list)
+    images: list[ImageBlock] = field(default_factory=list)
 
     # --- mutation (called by undo commands, which own undo/redo) ---
     def add_stroke(self, stroke: Stroke) -> None:
@@ -156,8 +206,21 @@ class Page:
     def get_text(self, text_id: str) -> TextBlock | None:
         return next((t for t in self.texts if t.id == text_id), None)
 
+    def add_image(self, block: ImageBlock) -> None:
+        if not any(i.id == block.id for i in self.images):
+            self.images.append(block)
+
+    def remove_image(self, image_id: str) -> ImageBlock | None:
+        for i, block in enumerate(self.images):
+            if block.id == image_id:
+                return self.images.pop(i)
+        return None
+
+    def get_image(self, image_id: str) -> ImageBlock | None:
+        return next((i for i in self.images if i.id == image_id), None)
+
     def element_count(self) -> int:
-        return len(self.strokes) + len(self.texts)
+        return len(self.strokes) + len(self.texts) + len(self.images)
 
     # --- serialization ---
     def to_page_dict(self) -> dict:
@@ -167,6 +230,7 @@ class Page:
             "height": self.height,
             "strokes": [s.to_dict() for s in self.strokes],
             "texts": [t.to_dict() for t in self.texts],
+            "images": [i.to_dict() for i in self.images],
         }
 
     @classmethod
@@ -177,6 +241,7 @@ class Page:
             strokes=[Stroke.from_dict(s, legacy=legacy)
                      for s in data.get("strokes", [])],
             texts=[TextBlock.from_dict(t) for t in data.get("texts", [])],
+            images=[ImageBlock.from_dict(i) for i in data.get("images", [])],
         )
 
     def to_dict(self) -> dict:
@@ -184,9 +249,11 @@ class Page:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Page":
-        if data.get("version") not in (1, 2, SCHEMA_VERSION):
+        if data.get("version") not in (1, 2, 3, SCHEMA_VERSION):
             raise ValueError(f"unsupported page version: {data.get('version')!r}")
-        return cls.from_page_dict(data, legacy=data.get("version") != SCHEMA_VERSION)
+        # Pre-v3 files stored a meaningless 4.0 base_width (see Stroke);
+        # v3+ files' widths are deliberate and must be kept as-is.
+        return cls.from_page_dict(data, legacy=(data.get("version") or 0) < 3)
 
 
 @dataclass
@@ -230,13 +297,13 @@ class Document:
     @classmethod
     def from_dict(cls, data: dict) -> "Document":
         version = data.get("version")
-        if version in (2, 3, DOCUMENT_SCHEMA_VERSION) and "pages" in data:
+        if version in (2, 3, 4, DOCUMENT_SCHEMA_VERSION) and "pages" in data:
             return cls(
                 pages=[Page.from_page_dict(
-                    p, legacy=version != DOCUMENT_SCHEMA_VERSION)
+                    p, legacy=version < 4)
                     for p in data.get("pages", [])],
                 current_index=int(data.get("current_index", 0)),
             )
-        if version in (1, 2, SCHEMA_VERSION):  # legacy single-page file
+        if version in (1, 2, 3, SCHEMA_VERSION):  # legacy single-page file
             return cls(pages=[Page.from_dict(data)])
         raise ValueError(f"unsupported document version: {version!r}")

@@ -10,18 +10,18 @@ from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap, QUndoStack
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QCheckBox, QColorDialog, QDialog, QDockWidget,
-    QDoubleSpinBox, QFileDialog, QLabel, QLineEdit, QMainWindow, QMenu,
-    QMessageBox, QPlainTextEdit, QPushButton, QSlider, QSpinBox,
-    QTableWidget, QTableWidgetItem, QTextEdit, QToolBar, QToolButton,
-    QVBoxLayout, QWidget,
+    QAbstractSpinBox, QApplication, QCheckBox, QColorDialog, QDialog, QDialogButtonBox,
+    QDockWidget, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+    QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit, QToolBar,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from inktotext.io.page_io import load_document, save_document
 from inktotext.model.geometry import points_bounds
-from inktotext.model.types import Document, Page, TextBlock
+from inktotext.model.types import Document, ImageBlock, Page, TextBlock
 from inktotext.ocr import create_provider
-from inktotext.ocr.base import OCRProvider
+from inktotext.ocr.base import OCRBlock, OCRProvider, blocks_to_plain_text
 from inktotext.ocr.rasterize import rasterize_strokes
 from inktotext.ocr.settings import (
     OcrSettings,
@@ -30,6 +30,7 @@ from inktotext.ocr.settings import (
     resolve_debug_dir,
 )
 from inktotext.ui.canvas import CanvasView, Tool
+from inktotext.ui.image_item import fit_size, math_pixmap
 from inktotext.ui.ocr_worker import OCRWorker
 from inktotext.ui.preferences_dialog import PreferencesDialog
 from inktotext.ui.tuning import StrokeSettings
@@ -154,6 +155,11 @@ class MainWindow(QMainWindow):
         self._ocr_thread: QThread | None = None
         self._ocr_worker: OCRWorker | None = None
         self._pending_ocr: dict | None = None
+        self._ocr_blocks: list[OCRBlock] = []
+        self._ocr_insert_ctx: dict | None = None
+        self._ocr_blocks_layout = None
+        self._ocr_empty_label: QLabel | None = None
+        self._ocr_insert_button: QPushButton | None = None
         self._ocr_auto_copy_check: QCheckBox | None = None
         self._ocr_replace_check: QCheckBox | None = None
         self._ocr_status_label: QLabel | None = None
@@ -168,6 +174,7 @@ class MainWindow(QMainWindow):
         self._build_ocr_status()
         self._canvas.selection_changed.connect(self._on_selection_changed)
         self._canvas.text_editing_changed.connect(self._on_text_editing_changed)
+        self._canvas.image_edit_requested.connect(self._edit_math_image)
         self._build_menus()
         self._update_page_ui()
         self._sync_color_ui()
@@ -411,13 +418,29 @@ class MainWindow(QMainWindow):
         self._ocr_error_label.setStyleSheet("color: #b91c1c;")
         self._ocr_error_label.hide()
         layout.addWidget(self._ocr_error_label)
-        self._ocr_text = QPlainTextEdit(body)
-        self._ocr_text.setPlaceholderText("Recognized text will appear here…")
-        layout.addWidget(self._ocr_text)
+        scroll = QScrollArea(body)
+        scroll.setObjectName("ocr_blocks_scroll")
+        scroll.setWidgetResizable(True)
+        container = QWidget(scroll)
+        blocks_layout = QVBoxLayout(container)
+        self._ocr_empty_label = QLabel("Recognized text will appear here…", container)
+        blocks_layout.addWidget(self._ocr_empty_label)
+        blocks_layout.addStretch(1)
+        scroll.setWidget(container)
+        layout.addWidget(scroll)
+        self._ocr_blocks_layout = blocks_layout
+        self._ocr_block_widgets: list[QWidget] = []
         self._ocr_copy_button = QPushButton("Copy", body)
         self._ocr_copy_button.setEnabled(False)
         self._ocr_copy_button.clicked.connect(self._copy_ocr_text)
         layout.addWidget(self._ocr_copy_button)
+        self._ocr_insert_button = QPushButton("Insert on page", body)
+        self._ocr_insert_button.setObjectName("ocr_insert_button")
+        self._ocr_insert_button.setEnabled(False)
+        self._ocr_insert_button.setToolTip(
+            "Place the recognized blocks on the page below the selection")
+        self._ocr_insert_button.clicked.connect(self._insert_ocr_on_page)
+        layout.addWidget(self._ocr_insert_button)
         self._ocr_auto_copy_check = QCheckBox(
             "Copy recognized text to clipboard automatically", body)
         self._ocr_auto_copy_check.setObjectName("ocr_auto_copy_check")
@@ -441,6 +464,125 @@ class MainWindow(QMainWindow):
         dock.hide()
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
         self._ocr_dock = dock
+
+    # ------------------------------------------------------- OCR blocks UI
+    def _clear_ocr_block_widgets(self) -> None:
+        layout = self._ocr_blocks_layout
+        if layout is None:
+            return
+        for widget in getattr(self, "_ocr_block_widgets", []):
+            layout.removeWidget(widget)
+            widget.deleteLater()
+        self._ocr_block_widgets = []
+
+    def _add_ocr_block_widget(self, widget: QWidget) -> None:
+        layout = self._ocr_blocks_layout
+        assert layout is not None
+        layout.insertWidget(layout.count() - 1, widget)  # before stretch
+        self._ocr_block_widgets.append(widget)
+
+    def _refresh_math_preview(self, block: OCRBlock, label: QLabel) -> None:
+        pixmap = math_pixmap(block.latex, display=block.display, color="#111111")
+        if pixmap is None:
+            label.setPixmap(QPixmap())
+            raw = block.latex.strip()
+            label.setText((f"$${raw}$$" if block.display else f"${raw}$") if raw else "(empty math)")
+            return
+        label.setText("")
+        target = label.width() if label.width() > 40 else 360
+        if pixmap.width() > target:
+            pixmap = pixmap.scaledToWidth(target, Qt.TransformationMode.SmoothTransformation)
+        label.setPixmap(pixmap)
+
+    def _show_ocr_blocks(self, blocks: list[OCRBlock]) -> None:
+        self._ocr_blocks = list(blocks)
+        self._clear_ocr_block_widgets()
+        if self._ocr_empty_label is not None:
+            self._ocr_empty_label.setText(
+                "" if blocks else "Recognized text will appear here…")
+            self._ocr_empty_label.setVisible(not blocks)
+        for block in self._ocr_blocks:
+            if block.type == "table":
+                self._add_ocr_block_widget(self._make_table_block_widget(block))
+            elif block.type == "math":
+                self._add_ocr_block_widget(self._make_math_block_widget(block))
+            else:
+                edit = QPlainTextEdit(block.content)
+                edit.setObjectName("ocr_text_block")
+                edit.textChanged.connect(
+                    lambda b=block, e=edit: setattr(b, "content", e.toPlainText()))
+                self._add_ocr_block_widget(edit)
+        has_content = bool(blocks_to_plain_text(self._ocr_blocks).strip())
+        if self._ocr_copy_button is not None:
+            self._ocr_copy_button.setEnabled(has_content)
+        if self._ocr_insert_button is not None:
+            self._ocr_insert_button.setEnabled(bool(self._ocr_blocks))
+
+    def _make_table_block_widget(self, block: OCRBlock) -> QTableWidget:
+        rows = block.rows or [[""]]
+        cols = max(1, max(len(r) for r in rows))
+        table = QTableWidget(len(rows), cols)
+        table.setObjectName("ocr_table_block")
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setVisible(False)
+        table.horizontalHeader().setStretchLastSection(True)
+        for r, row in enumerate(rows):
+            for c in range(cols):
+                table.setItem(r, c, QTableWidgetItem(row[c] if c < len(row) else ""))
+
+        def _changed(r: int, c: int) -> None:
+            while len(block.rows) <= r:
+                block.rows.append([])
+            while len(block.rows[r]) <= c:
+                block.rows[r].append("")
+            item = table.item(r, c)
+            block.rows[r][c] = item.text() if item else ""
+
+        table.cellChanged.connect(_changed)
+        return table
+
+    def _make_math_block_widget(self, block: OCRBlock) -> QWidget:
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        preview = QLabel(box)
+        preview.setObjectName("ocr_math_preview")
+        layout.addWidget(preview)
+        edit = QLineEdit(block.latex)
+        edit.setObjectName("ocr_math_latex_edit")
+        edit.setPlaceholderText("LaTeX…")
+        layout.addWidget(edit)
+        row = QHBoxLayout()
+        display_check = QCheckBox("Display", box)
+        display_check.setChecked(block.display)
+        row.addWidget(display_check)
+        copy_button = QPushButton("Copy LaTeX", box)
+        copy_button.setObjectName("ocr_math_copy_button")
+        row.addWidget(copy_button)
+        row.addStretch(1)
+        layout.addLayout(row)
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(300)
+        timer.timeout.connect(lambda: self._refresh_math_preview(block, preview))
+
+        def _edited() -> None:
+            block.latex = edit.text().strip().strip("$").strip()
+            timer.start()
+
+        def _toggled_display(checked: bool) -> None:
+            block.display = checked
+            self._refresh_math_preview(block, preview)
+
+        def _copy_latex() -> None:
+            QApplication.clipboard().setText(edit.text())
+            self.statusBar().showMessage("Copied LaTeX", 3000)
+
+        edit.textChanged.connect(_edited)
+        display_check.toggled.connect(_toggled_display)
+        copy_button.clicked.connect(_copy_latex)
+        self._refresh_math_preview(block, preview)
+        return box
 
     def _build_ocr_status(self) -> None:
         self._ocr_status_label = QLabel(self.statusBar())
@@ -567,12 +709,17 @@ class MainWindow(QMainWindow):
             "auto_copy": self._ocr_settings.auto_copy_to_clipboard,
             "replace": self._ocr_settings.replace_selection_with_text,
         }
+        self._ocr_insert_ctx = dict(self._pending_ocr)
         self._set_ocr_options_enabled(False)
         self._ocr_dock.show()
         self._ocr_dock.raise_()
-        self._ocr_text.setPlainText("Recognizing…")
-        self._ocr_text.setEnabled(False)
+        self._show_ocr_blocks([])
+        if self._ocr_empty_label is not None:
+            self._ocr_empty_label.setText("Recognizing…")
+            self._ocr_empty_label.setVisible(True)
         self._ocr_copy_button.setEnabled(False)
+        if self._ocr_insert_button is not None:
+            self._ocr_insert_button.setEnabled(False)
         self._ocr_error_label.hide()
         if self._ocr_action is not None:
             self._ocr_action.setEnabled(False)
@@ -612,15 +759,140 @@ class MainWindow(QMainWindow):
         self._set_ocr_options_enabled(True)
         self._on_selection_changed(len(self._canvas.selected_strokes()))
 
-    def _apply_pending_ocr(self, text: str) -> list[str]:
+    def _build_page_blocks(self, blocks: list[OCRBlock], x: float, y: float,
+                           color: str, font_size: float,
+                           page_width: float) -> tuple[list[TextBlock], list[ImageBlock]]:
+        """Convert OCR blocks to page items stacked downward from (x, y).
+
+        Text and tables become TextBlocks; math becomes an ImageBlock
+        carrying its LaTeX in metadata (falling back to a raw-LaTeX
+        TextBlock when the expression cannot be rendered).
+        """
+        texts: list[TextBlock] = []
+        images: list[ImageBlock] = []
+        cursor_y = y
+        gap = max(8.0, font_size * 0.5)
+        max_width = max(50.0, page_width - x)
+        for block in blocks:
+            if block.type == "math":
+                pixmap = math_pixmap(block.latex, display=block.display, color=color)
+                if pixmap is not None:
+                    target_h = font_size * (1.6 if block.display else 1.3)
+                    width, height = fit_size(pixmap, target_h, max_width)
+                    images.append(ImageBlock(
+                        x=x, y=cursor_y, width=width, height=height,
+                        metadata={"latex": block.latex, "display": block.display,
+                                  "color": color}))
+                    cursor_y += height + gap
+                elif block.latex.strip():
+                    raw = f"${block.latex.strip().strip('$')}$"
+                    texts.append(TextBlock(x=x, y=cursor_y, text=raw, color=color,
+                                           font_size=font_size))
+                    cursor_y += font_size * 1.25 + gap
+            elif block.type == "table":
+                text = "\n".join("\t".join(row) for row in block.rows)
+                if text.strip():
+                    texts.append(TextBlock(x=x, y=cursor_y, text=text, color=color,
+                                           font_size=font_size))
+                    cursor_y += font_size * 1.25 * max(1, text.count("\n") + 1) + gap
+            elif block.content.strip():
+                texts.append(TextBlock(x=x, y=cursor_y, text=block.content,
+                                       color=color, font_size=font_size))
+                lines = max(1, block.content.count("\n") + 1)
+                cursor_y += font_size * 1.25 * lines + gap
+        return texts, images
+
+    def _insert_ocr_on_page(self) -> None:
+        ctx = self._ocr_insert_ctx
+        if ctx is None or not self._ocr_blocks:
+            return
+        page = ctx["page"]
+        bounds = ctx["bounds"]
+        if page is not self._canvas.page or page is not self._document.current_page or bounds is None:
+            self.statusBar().showMessage(
+                "Not inserted on page (page switched since recognition)", 5000)
+            return
+        gap = max(8.0, ctx["font_size"] * 0.5)
+        start_y = bounds[3] + gap  # below the original handwriting
+        texts, images = self._build_page_blocks(
+            self._ocr_blocks, bounds[0], start_y, ctx["color"],
+            ctx["font_size"], page.width)
+        if not texts and not images:
+            return
+        if self._canvas.place_ocr_blocks(texts, images, label="Insert recognized text"):
+            self._dirty = True
+            if self._ocr_insert_button is not None:
+                self._ocr_insert_button.setEnabled(False)
+            self._ocr_insert_ctx = None
+            self.statusBar().showMessage(
+                "Inserted recognized content on page (Ctrl+Z to undo)", 5000)
+        else:
+            self.statusBar().showMessage("Not inserted on page", 5000)
+
+    def _edit_math_image(self, image_id: str) -> None:
+        """Double-click on a placed math image: re-edit its LaTeX."""
+        block = self._canvas.page.get_image(image_id)
+        if block is None:
+            return
+        before = block.copy()
+        latex0 = str(before.metadata.get("latex", ""))
+        display0 = bool(before.metadata.get("display", False))
+        color = str(before.metadata.get("color", "#111111"))
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Edit LaTeX")
+        layout = QVBoxLayout(dialog)
+        preview = QLabel(dialog)
+        layout.addWidget(preview)
+        edit = QLineEdit(latex0)
+        edit.setObjectName("math_image_latex_edit")
+        layout.addWidget(edit)
+        display_check = QCheckBox("Display math", dialog)
+        display_check.setChecked(display0)
+        layout.addWidget(display_check)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=dialog)
+        layout.addWidget(buttons)
+        holder = {"block": OCRBlock(type="math", latex=latex0, display=display0)}
+        timer = QTimer(dialog)
+        timer.setSingleShot(True)
+        timer.setInterval(300)
+        timer.timeout.connect(lambda: self._refresh_math_preview(holder["block"], preview))
+
+        def _edited() -> None:
+            holder["block"].latex = edit.text().strip().strip("$").strip()
+            timer.start()
+
+        edit.textChanged.connect(_edited)
+        display_check.toggled.connect(
+            lambda checked: (setattr(holder["block"], "display", checked),
+                             self._refresh_math_preview(holder["block"], preview)))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        self._refresh_math_preview(holder["block"], preview)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        after = before.copy()
+        after.metadata = dict(before.metadata)
+        after.metadata["latex"] = holder["block"].latex
+        after.metadata["display"] = holder["block"].display
+        pixmap = math_pixmap(holder["block"].latex,
+                             display=holder["block"].display, color=color)
+        if pixmap is not None and before.width > 0 and pixmap.width() > 0:
+            after.height = pixmap.height() * (before.width / pixmap.width())
+        self._canvas.update_image_block(before, after)
+        self._dirty = True
+
+    def _apply_pending_ocr(self, blocks: list[OCRBlock]) -> list[str]:
         """Finish-time side effects: auto-copy, then replace-in-place.
-        Returns status fragments. Empty text never copies or replaces."""
+        Returns status fragments. Empty results never trigger either."""
         notes: list[str] = []
         pending, self._pending_ocr = self._pending_ocr, None
-        if pending is None or not text.strip():
+        plain = blocks_to_plain_text(blocks)
+        if pending is None or not plain.strip():
             return notes
         if pending["auto_copy"]:
-            QApplication.clipboard().setText(text)
+            QApplication.clipboard().setText(plain)
             notes.append("copied to clipboard")
         if pending["replace"]:
             placed = False
@@ -634,37 +906,47 @@ class MainWindow(QMainWindow):
                     and s.points == pending["points"][sid]
                     for sid in ids)
                 if unchanged:
-                    block = TextBlock(
-                        x=bounds[0], y=bounds[1], text=text,
-                        color=pending["color"],
-                        font_size=pending["font_size"])
-                    placed = self._canvas.replace_strokes_with_text(ids, block)
-            notes.append("handwriting replaced with text (Ctrl+Z to undo)"
+                    texts, images = self._build_page_blocks(
+                        blocks, bounds[0], bounds[1], pending["color"],
+                        pending["font_size"], page.width)
+                    placed = self._canvas.place_ocr_blocks(
+                        texts, images, remove_stroke_ids=ids,
+                        label="Replace handwriting with text")
+                    if placed:
+                        self._dirty = True
+                        self._ocr_insert_ctx = None
+                        if self._ocr_insert_button is not None:
+                            self._ocr_insert_button.setEnabled(False)
+            notes.append("handwriting replaced with recognized content (Ctrl+Z to undo)"
                          if placed else
                          "not placed on page (selection changed or page switched)")
         return notes
 
-    def _on_ocr_finished(self, text: str) -> None:
+    def _on_ocr_finished(self, blocks: list[OCRBlock]) -> None:
         self._finish_ocr_thread()
-        self._ocr_text.setEnabled(True)
-        self._ocr_text.setPlainText(text)
-        self._ocr_copy_button.setEnabled(bool(text.strip()))
-        notes = self._apply_pending_ocr(text)
-        message = (f"Recognized {len(text)} characters via "
-                   f"{self._provider.name} ({self._provider.model_name})")
+        blocks = list(blocks or [])
+        self._show_ocr_blocks(blocks)
+        notes = self._apply_pending_ocr(blocks)
+        counts = {t: sum(1 for b in blocks if b.type == t)
+                  for t in ("text", "math", "table")}
+        detail = ", ".join(f"{n} {t}" for t, n in counts.items() if n)
+        message = (f"Recognized {len(blocks)} block(s) ({detail}) via "
+                   f"{self._provider.name} ({self._provider.model_name})"
+                   if blocks else
+                   f"No content recognized via {self._provider.name} "
+                   f"({self._provider.model_name})")
         if notes:
             message += "; " + "; ".join(notes)
         self.statusBar().showMessage(message, 5000)
-        if not text.strip():
+        if not blocks_to_plain_text(blocks).strip():
             self._ocr_error_label.setText("No text was recognized in the selection.")
             self._ocr_error_label.show()
 
     def _on_ocr_failed(self, message: str) -> None:
         self._pending_ocr = None
+        self._ocr_insert_ctx = None
         self._finish_ocr_thread()
-        self._ocr_text.setEnabled(True)
-        self._ocr_text.setPlainText("")
-        self._ocr_copy_button.setEnabled(False)
+        self._show_ocr_blocks([])
         self._show_ocr_error(message)
         self.statusBar().showMessage(message, 8000)
 
@@ -674,7 +956,7 @@ class MainWindow(QMainWindow):
         self._ocr_error_label.show()
 
     def _copy_ocr_text(self) -> None:
-        QApplication.clipboard().setText(self._ocr_text.toPlainText())
+        QApplication.clipboard().setText(blocks_to_plain_text(self._ocr_blocks))
         self.statusBar().showMessage("Copied recognized text", 3000)
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt name)

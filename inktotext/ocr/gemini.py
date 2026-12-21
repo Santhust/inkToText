@@ -4,12 +4,15 @@ from __future__ import annotations
 import logging
 
 from inktotext.ocr.base import (
+    OCR_BLOCK_SCHEMA,
     OCR_PROMPT,
     MissingAPIKeyError,
+    OCRBlock,
     OCRNetworkError,
     OCRProvider,
     OCRServiceError,
     OCRTimeoutError,
+    parse_blocks,
 )
 from inktotext.ocr.settings import OcrSettings, gemini_api_key, resolve_gemini_model
 
@@ -29,7 +32,7 @@ class GeminiProvider(OCRProvider):
     def model_name(self) -> str:
         return self._model
 
-    def transcribe(self, png_bytes: bytes) -> str:
+    def transcribe(self, png_bytes: bytes) -> list[OCRBlock]:
         api_key = gemini_api_key()
         if not api_key:
             raise MissingAPIKeyError(
@@ -51,11 +54,18 @@ class GeminiProvider(OCRProvider):
             response = client.models.generate_content(
                 model=self._model,
                 contents=[OCR_PROMPT,
-                          types.Part.from_bytes(data=png_bytes, mime_type="image/png")])
+                          types.Part.from_bytes(data=png_bytes, mime_type="image/png")],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=OCR_BLOCK_SCHEMA))
         except Exception as exc:  # mapped below; never leak the key
             raise _map_error(exc, errors, self._model) from exc
-        text = getattr(response, "text", None) or ""
-        return text.strip()
+        text = (getattr(response, "text", None) or "").strip()
+        blocks = parse_blocks(text)
+        if blocks is not None:
+            return blocks
+        logger.debug("Gemini structured parse failed; falling back to plain text")
+        return [OCRBlock(type="text", content=text)] if text else []
 
 
 def _map_error(exc: Exception, errors, model: str):

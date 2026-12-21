@@ -7,10 +7,11 @@ from collections.abc import Callable
 
 from PySide6.QtGui import QUndoCommand
 
-from inktotext.model.types import Page, Stroke, TextBlock
+from inktotext.model.types import ImageBlock, Page, Stroke, TextBlock
 
 SyncCallback = Callable[[Stroke], None]
 TextSyncCallback = Callable[[TextBlock], None]
+ImageSyncCallback = Callable[[ImageBlock], None]
 
 
 class AddStrokeCommand(QUndoCommand):
@@ -133,6 +134,70 @@ class UpdateTextCommand(QUndoCommand):
         if block is None:
             return
         _apply_text(block, snapshot)
+        self._on_changed(block)
+
+    def redo(self) -> None:
+        self._apply(self._after)
+
+    def undo(self) -> None:
+        self._apply(self._before)
+
+
+def _apply_image(block: ImageBlock, snapshot: ImageBlock) -> None:
+    block.x, block.y = snapshot.x, snapshot.y
+    block.width, block.height = snapshot.width, snapshot.height
+    block.metadata = dict(snapshot.metadata)
+
+
+class AddImageCommand(QUndoCommand):
+    def __init__(self, page: Page, block: ImageBlock,
+                 on_added: ImageSyncCallback, on_removed: ImageSyncCallback) -> None:
+        super().__init__("Add image")
+        self._page, self._block = page, block
+        self._on_added, self._on_removed = on_added, on_removed
+
+    def redo(self) -> None:
+        self._page.add_image(self._block)
+        self._on_added(self._block)
+
+    def undo(self) -> None:
+        self._page.remove_image(self._block.id)
+        self._on_removed(self._block)
+
+
+class RemoveImagesCommand(QUndoCommand):
+    def __init__(self, page: Page, blocks: list[ImageBlock],
+                 on_added: ImageSyncCallback, on_removed: ImageSyncCallback,
+                 text: str = "Erase image") -> None:
+        super().__init__(text)
+        self._page, self._blocks = page, list(blocks)
+        self._on_added, self._on_removed = on_added, on_removed
+
+    def redo(self) -> None:
+        for block in self._blocks:
+            self._page.remove_image(block.id)
+            self._on_removed(block)
+
+    def undo(self) -> None:
+        for block in self._blocks:
+            self._page.add_image(block)
+            self._on_added(block)
+
+
+class UpdateImageCommand(QUndoCommand):
+    """One edit session (LaTeX re-render, move) as a single step."""
+    def __init__(self, page: Page, before: ImageBlock, after: ImageBlock,
+                 on_changed: ImageSyncCallback) -> None:
+        super().__init__("Edit image")
+        self._page = page
+        self._before, self._after = before.copy(), after.copy()
+        self._on_changed = on_changed
+
+    def _apply(self, snapshot: ImageBlock) -> None:
+        block = self._page.get_image(snapshot.id)
+        if block is None:
+            return
+        _apply_image(block, snapshot)
         self._on_changed(block)
 
     def redo(self) -> None:

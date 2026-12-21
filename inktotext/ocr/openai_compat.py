@@ -6,17 +6,28 @@ content (OpenAI, OpenRouter, local servers such as llama.cpp / LM Studio).
 from __future__ import annotations
 
 import base64
+import json
 import logging
 
 from inktotext.ocr.base import (
+    OCR_BLOCK_SCHEMA,
     OCR_PROMPT,
     MissingAPIKeyError,
     ModelNotConfiguredError,
+    OCRBlock,
     OCRNetworkError,
     OCRProvider,
     OCRServiceError,
     OCRTimeoutError,
+    parse_blocks,
 )
+
+_PROMPT_WITH_SCHEMA = (
+    OCR_PROMPT
+    + "\nReturn only a JSON object matching this schema (no markdown fences): "
+    + json.dumps(OCR_BLOCK_SCHEMA)
+)
+
 from inktotext.ocr.settings import (
     OcrSettings,
     openai_api_key,
@@ -45,7 +56,7 @@ class OpenAICompatibleProvider(OCRProvider):
     def base_url(self) -> str:
         return self._base_url
 
-    def transcribe(self, png_bytes: bytes) -> str:
+    def transcribe(self, png_bytes: bytes) -> list[OCRBlock]:
         if not self._model:
             raise ModelNotConfiguredError(
                 "No model configured for the OpenAI-compatible provider. "
@@ -68,12 +79,28 @@ class OpenAICompatibleProvider(OCRProvider):
             response = client.chat.completions.create(
                 model=self._model,
                 messages=[{"role": "user", "content": [
-                    {"type": "text", "text": OCR_PROMPT},
+                    {"type": "text", "text": _PROMPT_WITH_SCHEMA},
                     {"type": "image_url", "image_url": {"url": data_uri}},
                 ]}])
         except Exception as exc:
             raise _map_error(exc, openai, self._model, self._base_url) from exc
-        return _response_text(response).strip()
+        text = _response_text(response).strip()
+        blocks = parse_blocks(_strip_fences(text))
+        if blocks is not None:
+            return blocks
+        return [OCRBlock(type="text", content=text)] if text else []
+
+
+def _strip_fences(text: str) -> str:
+    s = text.strip()
+    if s.startswith("```"):
+        lines = s.splitlines()
+        # drop opening fence (``` or ```json) and any closing fence
+        lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        s = "\n".join(lines).strip()
+    return s
 
 
 def _response_text(response) -> str:

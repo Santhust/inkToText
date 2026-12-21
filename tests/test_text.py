@@ -3,7 +3,7 @@ import sys
 import pytest
 
 from inktotext.io.page_io import load_document, load_page, save_document, save_page
-from inktotext.model import Document, Page, Point, Stroke, TextBlock
+from inktotext.model import Document, ImageBlock, Page, Point, Stroke, TextBlock
 from inktotext.model.geometry import point_in_polygon, point_in_rect_expanded
 
 
@@ -87,6 +87,31 @@ def test_eraser_rect_expanded_hit():
     assert not point_in_rect_expanded(Point(100, 130), 100, 100, 40, 10, 5)
     # Corner: Chebyshev-style growth would hit, Euclidean must not.
     assert not point_in_rect_expanded(Point(144, 114), 100, 100, 40, 10, 5)
+
+
+def test_imageblock_round_trip_with_latex_metadata(tmp_path):
+    block = ImageBlock(x=10, y=20, width=300, height=80,
+                       metadata={"latex": r"\frac{1}{2}", "display": True})
+    assert ImageBlock.from_dict(block.to_dict()) == block
+    page = Page(images=[block])
+    path = tmp_path / "img.json"
+    save_page(page, path)
+    loaded = load_page(path)
+    assert loaded == page
+    assert loaded.images[0].metadata["latex"] == r"\frac{1}{2}"
+    assert loaded.images[0].metadata["display"] is True
+    # metadata copies are independent
+    clone = block.copy()
+    clone.metadata["latex"] = "x"
+    assert block.metadata["latex"] == r"\frac{1}{2}"
+
+
+def test_legacy_files_without_images_load_empty(tmp_path):
+    path = tmp_path / "legacy3.json"
+    path.write_text('{"version": 3, "strokes": [], "texts": '
+                    '[{"id": "t1", "x": 1, "y": 2, "text": "old"}]}')
+    page = load_page(path)
+    assert page.images == [] and page.texts[0].text == "old"
 
 
 def test_lasso_center_rule_for_text():
