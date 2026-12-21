@@ -11,7 +11,7 @@ import os
 import time
 from enum import Enum
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QCursor, QMouseEvent, QPainter, QPen, QPolygonF, QTabletEvent, QTransform, QUndoStack, QWheelEvent,
 )
@@ -36,6 +36,7 @@ if os.environ.get("INKTOTEXT_DEBUG") and not logging.getLogger().handlers:
     logging.basicConfig(level=logging.DEBUG,
                         format="%(levelname)s %(name)s: %(message)s")
 
+TABLET_ENTRY_GAP_S = 1.0   # tablet-event silence this long => pen re-enters our surface
 MOUSE_PRESSURE = 0.5       # fallback pressure for plain mouse input
 ERASER_RADIUS_PX = 14.0    # on-screen brush radius, converted to scene units
 ZOOM_MIN, ZOOM_MAX = 0.05, 16.0
@@ -81,6 +82,8 @@ class CanvasView(QGraphicsView):
         self._pen_cursor_diameter: int | None = None
         self._pen_cursor_color: str | None = None  # hex; cache key w/ diameter
         self._expected_cursor: QCursor | None = None
+        self._last_cursor_force_at = 0.0
+        self._cursor_force_pending = False  # set on leave/focus-out/proximity-out
         self._items: dict[str, StrokeItem] = {}
         self._text_items: dict[str, TextItem] = {}
         self._selected: set[str] = set()
@@ -165,31 +168,146 @@ class CanvasView(QGraphicsView):
             self._pen_cursor_color = self._pen_color
             shape = self._settings.pointer_shape
             self._apply_cursor(make_pointer_cursor(
-                shape, diameter, QColor(self._pen_color)))
+                shape, diameter, QColor(self._pen_color)), reassert=force)
 
-    def _apply_cursor(self, cursor: QCursor) -> None:
+    def _apply_cursor(self, cursor: QCursor, reassert: bool = False) -> None:
         self._expected_cursor = cursor
+        if reassert and cursor.shape() != Qt.CursorShape.ArrowCursor:
+            # Toggle through Arrow first: Qt's Wayland platform caches the
+            # last cursor sent for both the pointer and the tablet tool
+            # (CursorSurface) and dedups an identical re-set, so simply
+            # re-setting the same cursor after the compositor dropped it
+            # (e.g. on proximity loss) would never be re-sent.
+            arrow = QCursor(Qt.CursorShape.ArrowCursor)
+            self.setCursor(arrow)
+            self.viewport().setCursor(arrow)
         self.setCursor(cursor)
+        # The displayed cursor is the viewport's; set it explicitly too so
+        # a divergent viewport cursor (scene-item hover, text editing)
+        # cannot shadow the view's.
+        self.viewport().setCursor(cursor)
 
-    def _ensure_cursor(self) -> None:
+    def _ensure_cursor(self, force: bool = False, reason: str = "") -> None:
         """Re-apply our cursor if something external replaced it.
 
         On Wayland, losing tablet proximity makes the compositor restore
-        the mouse (arrow) cursor, and Qt does not automatically re-apply
-        the widget cursor when the pen re-enters proximity — so without
-        this, the custom pen cursor never comes back until the tool is
-        re-selected.
+        the mouse (arrow) cursor for the tablet device, and Qt does not
+        automatically re-apply the widget cursor when the pen re-enters
+        proximity — so without this, the custom pen cursor never comes
+        back until the tool is re-selected.
+
+        NOTE: cursor() returns a copy that compares unequal even when it
+        legitimately holds our cursor, so compare by shape (a Wayland
+        reset shows up as ArrowCursor replacing Bitmap/Cross/hand).
+        The shape check alone is not sufficient: a compositor-side reset
+        for the tablet device leaves the widget cursor property unchanged
+        (still Bitmap), so the check passes while the arrow is displayed.
+        `force=True` re-asserts unconditionally (with the Arrow toggle
+        in _apply_cursor to defeat Qt's identical-cursor dedup); use it
+        on proximity-enter, widget enter/focus-in, and throttled hover.
         """
-        # NOTE: cursor() returns a copy that compares unequal even when it
-        # legitimately holds our cursor, so compare by shape (a Wayland
-        # reset shows up as ArrowCursor replacing Bitmap/Cross/hand).
-        if self._expected_cursor is not None \
-                and self.cursor().shape() != self._expected_cursor.shape():
-            self.setCursor(self._expected_cursor)
+        expected = self._expected_cursor
+        if expected is None:
+            return
+        if not force \
+                and self.cursor().shape() == expected.shape() \
+                and self.viewport().cursor().shape() == expected.shape():
+            return
+        logger.debug("re-asserting cursor shape=%s view=%s viewport=%s force=%s reason=%s",
+                     expected.shape(), self.cursor().shape(),
+                     self.viewport().cursor().shape(), force, reason or "-")
+        if force:
+            self._last_cursor_force_at = time.monotonic()
+            self._cursor_force_pending = False
+            self._apply_cursor(expected, reassert=True)
+        else:
+            self._apply_cursor(expected)
+
+    @staticmethod
+    def _event_global_pos(event) -> QPointF | None:
+        fn = getattr(event, "globalPosition", None)
+        return fn() if callable(fn) else None
+
+    def _warp_pointer_to_pen(self, global_pos: QPointF | None) -> None:
+        """Last-resort tablet-cursor recovery: force a pointer
+        leave+enter cycle on this window, ending at the pen position.
+
+        Qt's Wayland backend only pushes a widget cursor to devices while
+        this window has *pointer* (mouse) focus (QWaylandCursor::
+        changeCursor gates on pointer()->focusWindow()), and its pointer
+        enter handler is what re-pushes the stored cursor to the tablet
+        tool. When the pen enters while the mouse is elsewhere, the seat
+        cursor stays the default arrow and the tablet tool shows it, no
+        matter how often we setCursor. A single warp to the pen may not
+        generate an enter (pointer already counted inside, or compositor
+        tracking the pointer to the tablet), so warp just outside the
+        window first, then back in to the pen — mirroring the physical
+        mouse entering from outside, which is known to fix the cursor.
+        No-op when the pen position is outside our rect, or where the
+        compositor lacks pointer-warp (Qt then just warns)."""
+        if global_pos is None:
+            logger.debug("tablet-entry warp skipped: no global pen position")
+            return
+        rect = QRectF(self.mapToGlobal(self.rect().topLeft()), self.size())
+        cursor_pos = QCursor.pos()
+        pen_inside = rect.contains(global_pos)
+        logger.debug("tablet-entry warp check: pen=%s rect=%s cursor=%s pen_inside=%s cursor_inside=%s",
+                     global_pos, rect, cursor_pos, pen_inside,
+                     rect.contains(cursor_pos))
+        if not pen_inside:
+            return
+        outside_y = min(max(global_pos.y(), rect.top() + 1), rect.bottom() - 1)
+        outside = QPointF(rect.left() - 2, outside_y)
+        target = global_pos.toPoint()
+        logger.debug("tablet-entry warp: pointer out to %s, then in to %s",
+                     outside, target)
+        QCursor.setPos(outside.toPoint())
+        QTimer.singleShot(50, lambda: QCursor.setPos(target))
+
+    def _tablet_entry_cursor(self, global_pos: QPointF | None = None) -> None:
+        """Cursor recovery on pen (re)entry to this surface: forced
+        re-assert, bracketed by an override-cursor toggle (which Qt
+        applies independently of the stored widget cursor), then the
+        pointer warp fallback. See _warp_pointer_to_pen."""
+        logger.debug("tablet entry cursor recovery global=%s", global_pos)
+        expected = self._expected_cursor
+        app = QApplication.instance()
+        if expected is not None and app is not None:
+            app.setOverrideCursor(expected)
+            try:
+                self._ensure_cursor(force=True, reason="tablet-entry")
+            finally:
+                app.restoreOverrideCursor()
+        else:
+            self._ensure_cursor(force=True, reason="tablet-entry")
+        self._warp_pointer_to_pen(global_pos)
+
+    def _maybe_force_cursor(self) -> None:
+        """Tablet-hover safety net: force a re-assert when a cursor loss
+        was flagged (proximity-out/focus-out/leave) or none has happened
+        recently; otherwise just repair a visible shape mismatch. The
+        5s floor keeps the Arrow toggle from firing per hover sample."""
+        if self._cursor_force_pending \
+                or time.monotonic() - self._last_cursor_force_at >= 5.0:
+            self._ensure_cursor(force=True, reason="hover-throttle")
+        else:
+            self._ensure_cursor()
 
     def enterEvent(self, event) -> None:  # noqa: N802 (Qt name)
-        self._ensure_cursor()
+        self._ensure_cursor(force=True, reason="enter")
         super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        self._cursor_force_pending = True
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        self._ensure_cursor(force=True, reason="focus-in")
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        self._cursor_force_pending = True
+        super().focusOutEvent(event)
 
     def set_tool(self, tool: Tool) -> None:
         # Switching tools finishes any text edit first (no-op when not
@@ -209,13 +327,17 @@ class CanvasView(QGraphicsView):
             self._refresh_pen_cursor(force=True)
         elif tool is Tool.ERASER:
             # Circle sized to the actual eraser brush footprint.
-            self._apply_cursor(make_eraser_cursor(int(ERASER_RADIUS_PX * 2)))
+            self._apply_cursor(make_eraser_cursor(int(ERASER_RADIUS_PX * 2)),
+                               reassert=True)
         elif tool is Tool.LASSO:
-            self._apply_cursor(QCursor(Qt.CursorShape.CrossCursor))
+            self._apply_cursor(QCursor(Qt.CursorShape.CrossCursor),
+                               reassert=True)
         elif tool is Tool.TEXT:
-            self._apply_cursor(QCursor(Qt.CursorShape.IBeamCursor))
+            self._apply_cursor(QCursor(Qt.CursorShape.IBeamCursor),
+                               reassert=True)
         else:  # PAN
-            self._apply_cursor(QCursor(Qt.CursorShape.OpenHandCursor))
+            self._apply_cursor(QCursor(Qt.CursorShape.OpenHandCursor),
+                               reassert=True)
         self._sync_selection_overlay()
 
     @property
@@ -748,6 +870,9 @@ class CanvasView(QGraphicsView):
         if self._scene.focusItem() is item:
             item.clearFocus()
         self.text_editing_changed.emit(False)
+        # The editor may have left its own (I-beam) cursor on the viewport;
+        # re-assert the tool cursor now that editing is over.
+        self._ensure_cursor(force=True, reason="text-commit")
         text = item.toPlainText()
         block = item.block
         if not text.strip():
@@ -1105,17 +1230,33 @@ class CanvasView(QGraphicsView):
 
     # ------------------------------------------------------------ Qt events
     def tabletEvent(self, event: QTabletEvent) -> None:  # noqa: N802 (Qt name)
-        self._last_tablet_at = time.monotonic()
+        now = time.monotonic()
+        # A long silence means tablet events were going to another surface
+        # in between (pen outside this window): the window crossing fires
+        # no enterEvent (pointer-only) and may fire no proximity-enter
+        # either, so treat the first event after a gap as surface entry.
+        # Continuous hover/move events arrive milliseconds apart.
+        gap = 0.0 if self._last_tablet_at == 0.0 else now - self._last_tablet_at
+        pen_entered = self._last_tablet_at == 0.0 or gap > TABLET_ENTRY_GAP_S
+        self._last_tablet_at = now
+        if pen_entered:
+            logger.debug("tablet (re)entry detected type=%s gap=%.2fs",
+                         event.type(), gap)
         if event.type() == event.Type.TabletEnterProximity:
             # Wayland: the compositor drops our custom cursor to the arrow
             # when proximity is lost and Qt does not restore it on re-entry.
+            # Force: the widget cursor property may still claim Bitmap
+            # while the tablet device displays the arrow.
             logger.debug("tablet entered proximity; restoring cursor")
-            self._ensure_cursor()
+            self._tablet_entry_cursor(self._event_global_pos(event))
             event.accept()
             return
         if event.type() == event.Type.TabletLeaveProximity:
             logger.debug("tablet left proximity (mode=%s)", self._mode)
-            if self._sel_drag is not None and self._sel_drag["source"] == "tablet":
+            self._cursor_force_pending = True
+            if self._panning:
+                self._end_pan()
+            elif self._sel_drag is not None and self._sel_drag["source"] == "tablet":
                 self._sel_release()  # bake last preview; no release event
             elif self._mode is not None and self._input_source == "tablet":
                 self._finish()  # contact ended without a release event
@@ -1130,6 +1271,10 @@ class CanvasView(QGraphicsView):
             super().tabletEvent(event)
             return
         event.accept()
+        # Repair a visible (widget-level) cursor reset on every pen event,
+        # including mid-stroke / mid-drag moves below, which previously
+        # skipped _ensure_cursor entirely.
+        self._ensure_cursor()
         eraser_tip = ptype_name == "Eraser"
         # Pen barrel (side) button, reported as the right mouse button.
         barrel_held = bool(event.buttons() & Qt.MouseButton.RightButton)
@@ -1147,6 +1292,8 @@ class CanvasView(QGraphicsView):
             logger.debug("tablet press while stroke active; finishing previous stroke")
             self._finish()
         if event.type() == event.Type.TabletPress and self._mode is None and not self._panning:
+            if pen_entered:  # pen touched down right after (re)entering
+                self._tablet_entry_cursor(self._event_global_pos(event))
             if not eraser_tip and not barrel_held and self._tool is Tool.LASSO \
                     and self._sel_press(point, "tablet"):
                 pass  # selection move/rotate drag started; moves follow below
@@ -1170,7 +1317,15 @@ class CanvasView(QGraphicsView):
             elif self._mode is not None and self._input_source == "tablet":
                 self._continue_tablet(point, barrel_held, eraser_tip)
             elif self._mode is None:
-                self._ensure_cursor()  # hovering: reclaim cursor if Wayland reset it
+                # Hovering: reclaim cursor if Wayland reset it; force the
+                # re-send (throttled) because a compositor-side tablet
+                # reset is invisible to the widget shape check. A long
+                # event gap means the pen just (re)entered this surface —
+                # always force then, plus the entry-specific fallbacks.
+                if pen_entered:
+                    self._tablet_entry_cursor(self._event_global_pos(event))
+                else:
+                    self._maybe_force_cursor()
         elif event.type() == event.Type.TabletRelease:
             if self._panning:
                 self._end_pan()
@@ -1225,6 +1380,9 @@ class CanvasView(QGraphicsView):
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        # Repair a visible cursor reset in every branch (pan/text/selection
+        # drags and mouse strokes previously skipped this).
+        self._ensure_cursor()
         if self._panning:
             self._continue_pan(event.position())
             event.accept()

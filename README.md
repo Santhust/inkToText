@@ -43,6 +43,10 @@ python -m pytest -q       # model / lasso / JSON — no display needed
   - **OpenAI-compatible** (`openai` SDK, chat-completions image input): needs `OPENAI_API_KEY`; base URL from `OPENAI_BASE_URL` > Preferences > `https://api.openai.com/v1`; model from `OPENAI_MODEL` > Preferences (no default).
   - API keys are read from the environment only, never stored in settings. Enable *Save rasterized PNG sent to the model* in Preferences (or set `INKTOTEXT_OCR_DEBUG_DIR`) to inspect exactly what is sent.
 
+## Known issues
+
+- **Pen cursor shows as a plain arrow (KDE/Wayland):** when the pen enters the window from outside while the mouse pointer is outside the window, the pen may keep showing the default arrow instead of the dot+circle cursor (drawing and pressure are unaffected). Workaround: move the mouse into the window once, or park it inside the window — the pen cursor then appears and stays correct. Cause: Qt's Wayland backend only pushes the widget cursor to the tablet device when the *mouse pointer* enters the window, and compositors without `pointer-warp-v1` (e.g. KWin 6.3) can't be made to do so programmatically. inkToText already attempts the warp on pen entry, so this resolves automatically on compositors that support pointer-warp, or when Qt updates the tablet cursor on surface changes. Set `INKTOTEXT_DEBUG=1` for diagnostic logging of pen-entry/cursor recovery.
+
 ## Layout
 
 - `inktotext/model/` — `Page`/`Stroke`/`Point` dataclasses + geometry. Pure Python, no Qt.
