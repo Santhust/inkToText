@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 
 from inktotext.io.pdf_export import export_pdf as render_pdf_to_file
 from inktotext.io.png_export import export_png as render_png_to_file
-from inktotext.model.geometry import point_in_polygon, point_in_rect_expanded, points_bounds, rotate_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
+from inktotext.model.geometry import ellipse_polygon, point_in_polygon, point_in_rect_expanded, points_bounds, rect_polygon, rotate_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
 from inktotext.model.types import ImageBlock, Page, Point, Stroke, TextBlock
 from inktotext.ui.commands import AddImageCommand, AddStrokeCommand, AddTextCommand, RemoveImagesCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateImageCommand, UpdateStrokesCommand, UpdateTextCommand
 from inktotext.ui.cursor import make_eraser_cursor, make_pointer_cursor
@@ -53,8 +53,13 @@ class Tool(Enum):
     PEN = "pen"
     ERASER = "eraser"
     LASSO = "lasso"
+    RECT_SELECT = "rect_select"
+    ELLIPSE_SELECT = "ellipse_select"
     PAN = "pan"
     TEXT = "text"
+
+
+SELECT_TOOLS = frozenset({Tool.LASSO, Tool.RECT_SELECT, Tool.ELLIPSE_SELECT})
 
 
 class CanvasView(QGraphicsView):
@@ -112,7 +117,10 @@ class CanvasView(QGraphicsView):
         self._barrel_erasing = False  # erase session started via pen barrel button
         self._lasso_points: list[Point] = []
         self._lasso_item: QGraphicsPolygonItem | None = None
-        # selection overlay + move/rotate drag (Lasso tool only)
+        self._select_anchor: Point | None = None  # rect/ellipse drag start
+        self._select_current: Point | None = None
+        self._shape_item = None  # live rect/ellipse marquee preview
+        # selection overlay + move/rotate drag (select tools only)
         self._sel_box_item: QGraphicsRectItem | None = None
         self._sel_handle_item: QGraphicsEllipseItem | None = None
         self._sel_drag: dict | None = None
@@ -333,7 +341,7 @@ class CanvasView(QGraphicsView):
             # Circle sized to the actual eraser brush footprint.
             self._apply_cursor(make_eraser_cursor(int(ERASER_RADIUS_PX * 2)),
                                reassert=True)
-        elif tool is Tool.LASSO:
+        elif tool in SELECT_TOOLS:
             self._apply_cursor(QCursor(Qt.CursorShape.CrossCursor),
                                reassert=True)
         elif tool is Tool.TEXT:
@@ -708,10 +716,10 @@ class CanvasView(QGraphicsView):
         self._sel_box_item = self._sel_handle_item = None
 
     def _sync_selection_overlay(self) -> None:
-        """(Re)draw box+handle for the current selection. Lasso tool only,
-        so the box never shows under the pen/eraser tools."""
+        """(Re)draw box+handle for the current selection. Select tools
+        only, so the box never shows under the pen/eraser tools."""
         self._remove_selection_overlay()
-        if self._tool is not Tool.LASSO or not self._selected:
+        if self._tool not in SELECT_TOOLS or not self._selected:
             return
         rect = self._selection_rect()
         if rect is None:
@@ -735,8 +743,9 @@ class CanvasView(QGraphicsView):
 
     def _sel_press(self, point: Point, source: str) -> bool:
         """Start a selection move/rotate drag when the press lands on the
-        handle or inside the selection box. False -> caller starts a lasso."""
-        if self._tool is not Tool.LASSO or not self._selected or self._editing_item is not None:
+        handle or inside the selection box. False -> caller starts a
+        new marquee (lasso / rect / ellipse)."""
+        if self._tool not in SELECT_TOOLS or not self._selected or self._editing_item is not None:
             return False
         rect = self._selection_rect()
         if rect is None:
@@ -1194,6 +1203,21 @@ class CanvasView(QGraphicsView):
             self._lasso_item.setBrush(QBrush(fill_color))
             self._scene.addItem(self._lasso_item)
             self._update_lasso_item()
+        elif mode in SELECT_TOOLS:  # rect / ellipse marquee
+            self._select_anchor = first
+            self._select_current = first
+            if mode is Tool.RECT_SELECT:
+                self._shape_item = QGraphicsRectItem()
+            else:
+                self._shape_item = QGraphicsEllipseItem()
+            sel_color = QColor(0x1E90FF)
+            fill_color = QColor(0x1E90FF)
+            fill_color.setAlpha(40)
+            self._shape_item.setPen(QPen(sel_color))
+            self._shape_item.setBrush(QBrush(fill_color))
+            self._shape_item.setZValue(4)
+            self._scene.addItem(self._shape_item)
+            self._update_shape_item(first)
 
     def _continue(self, point: Point) -> None:
         if self._mode is Tool.PEN and self._building is not None:
@@ -1212,6 +1236,9 @@ class CanvasView(QGraphicsView):
             if self._far_enough(self._lasso_points, point):
                 self._lasso_points.append(point)
                 self._update_lasso_item()
+        elif self._mode in SELECT_TOOLS:  # rect / ellipse marquee drag
+            self._select_current = point
+            self._update_shape_item(point)
 
     def _log_stroke_stats(self, stroke: Stroke) -> None:
         """Enable with INKTOTEXT_DEBUG=1. Answers 'are points being dropped,
@@ -1268,25 +1295,20 @@ class CanvasView(QGraphicsView):
             self._last_raw_point = None
         elif self._mode is Tool.ERASER:
             self._commit_erase()  # also clears _barrel_erasing
-        elif self._mode is Tool.LASSO:
+        elif self._mode in SELECT_TOOLS:
             self._remove_lasso_item()
-            selected = {s.id for s in strokes_inside_polygon(self._page, self._lasso_points)}
-            for block in self._page.texts:
-                item = self._text_items.get(block.id)
-                if item is None:
-                    continue
-                center = item.sceneBoundingRect().center()
-                if point_in_polygon(Point(center.x(), center.y()), self._lasso_points):
-                    selected.add(block.id)
-            for block in self._page.images:
-                item = self._image_items.get(block.id)
-                if item is None:
-                    continue
-                center = item.sceneBoundingRect().center()
-                if point_in_polygon(Point(center.x(), center.y()), self._lasso_points):
-                    selected.add(block.id)
+            self._remove_shape_item()
+            if self._mode is Tool.LASSO:
+                polygon = self._lasso_points
+            elif self._mode is Tool.RECT_SELECT:
+                polygon = rect_polygon(self._select_anchor, self._select_current) \
+                    if self._select_anchor is not None and self._select_current is not None else []
+            else:
+                polygon = ellipse_polygon(self._select_anchor, self._select_current) \
+                    if self._select_anchor is not None and self._select_current is not None else []
             self._lasso_points = []
-            self._apply_selection(selected)
+            self._select_anchor = self._select_current = None
+            self._finish_selection(polygon)
         self._mode, self._input_source = None, None
 
     def _cancel_in_progress(self) -> None:
@@ -1296,6 +1318,7 @@ class CanvasView(QGraphicsView):
         if self._live_item is not None:
             self._scene.removeItem(self._live_item)
         self._remove_lasso_item()
+        self._remove_shape_item()
         self._building = self._live_item = None
         self._erasing = None
         self._erasing_texts = {}
@@ -1304,8 +1327,42 @@ class CanvasView(QGraphicsView):
         self._resumed_after_barrel = False
         self._last_raw_point = None
         self._lasso_points = []
+        self._select_anchor = self._select_current = None
         self._mode = self._input_source = None
         self._panning = False
+
+    def _finish_selection(self, polygon: list[Point]) -> None:
+        """Apply a marquee polygon (lasso / rect / ellipse) as the selection:
+        strokes by the >50%-points rule, texts/images by centre inside."""
+        selected = {s.id for s in strokes_inside_polygon(self._page, polygon)}
+        for block in self._page.texts:
+            item = self._text_items.get(block.id)
+            if item is None:
+                continue
+            center = item.sceneBoundingRect().center()
+            if point_in_polygon(Point(center.x(), center.y()), polygon):
+                selected.add(block.id)
+        for block in self._page.images:
+            item = self._image_items.get(block.id)
+            if item is None:
+                continue
+            center = item.sceneBoundingRect().center()
+            if point_in_polygon(Point(center.x(), center.y()), polygon):
+                selected.add(block.id)
+        self._apply_selection(selected)
+
+    def _update_shape_item(self, point: Point) -> None:
+        if self._shape_item is None or self._select_anchor is None:
+            return
+        rect = QRectF(self._select_anchor.x, self._select_anchor.y,
+                      point.x, point.y).normalized()
+        self._shape_item.setRect(rect)
+
+    def _remove_shape_item(self) -> None:
+        if self._shape_item is not None:
+            if self._shape_item.scene() is not None:
+                self._scene.removeItem(self._shape_item)
+            self._shape_item = None
 
     def _update_lasso_item(self) -> None:
         if self._lasso_item is None:
@@ -1438,7 +1495,7 @@ class CanvasView(QGraphicsView):
         if event.type() == event.Type.TabletPress and self._mode is None and not self._panning:
             if pen_entered:  # pen touched down right after (re)entering
                 self._tablet_entry_cursor(self._event_global_pos(event))
-            if not eraser_tip and not barrel_held and self._tool is Tool.LASSO \
+            if not eraser_tip and not barrel_held and self._tool in SELECT_TOOLS \
                     and self._sel_press(point, "tablet"):
                 pass  # selection move/rotate drag started; moves follow below
             elif self._tool is Tool.PAN:
@@ -1517,7 +1574,7 @@ class CanvasView(QGraphicsView):
             else:
                 event.accept()
             return
-        if self._tool is Tool.LASSO and self._sel_press(point, "mouse"):
+        if self._tool in SELECT_TOOLS and self._sel_press(point, "mouse"):
             event.accept()
             return
         self._begin(self._tool, "mouse", point)

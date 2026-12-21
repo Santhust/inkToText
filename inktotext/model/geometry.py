@@ -105,6 +105,32 @@ def snap_angle(angle_degrees: float, step: float = 15.0) -> float:
     return round(angle_degrees / step) * step
 
 
+def rect_polygon(a: Point, b: Point) -> list[Point]:
+    """Rectangle polygon spanning corners *a* and *b* (any drag direction)."""
+    x0, x1 = min(a.x, b.x), max(a.x, b.x)
+    y0, y1 = min(a.y, b.y), max(a.y, b.y)
+    return [Point(x0, y0), Point(x1, y0), Point(x1, y1), Point(x0, y1)]
+
+
+def ellipse_polygon(a: Point, b: Point, segments: int = 48) -> list[Point]:
+    """Ellipse polygon inscribed in the rect spanning *a* and *b*.
+
+    Returns [] for a degenerate (zero-width or zero-height) drag, a
+    click with no drag selects nothing via strokes_inside_polygon.
+    """
+    if segments < 3 or a.x == b.x or a.y == b.y:
+        return []
+    cx = (a.x + b.x) / 2.0
+    cy = (a.y + b.y) / 2.0
+    rx = abs(b.x - a.x) / 2.0
+    ry = abs(b.y - a.y) / 2.0
+    return [
+        Point(cx + rx * math.cos(2.0 * math.pi * i / segments),
+              cy + ry * math.sin(2.0 * math.pi * i / segments))
+        for i in range(segments)
+    ]
+
+
 def strokes_inside_polygon(
     page: Page, polygon: list[Point], min_fraction: float = 0.5
 ) -> list[Stroke]:

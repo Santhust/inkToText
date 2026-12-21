@@ -38,20 +38,14 @@ from inktotext.ui.tuning import StrokeSettings
 RECENT_FILES_KEY = "recentFiles"
 MAX_RECENT_FILES = 5
 
-_TOOL_ACTIONS = [
-    ("Pen", Tool.PEN, "P"),
-    ("Text", Tool.TEXT, "T"),
-    ("Eraser", Tool.ERASER, "E"),
-    ("Lasso", Tool.LASSO, "L"),
-    ("Pan", Tool.PAN, "H"),
-]
-
 # Single-letter tool keys, matched by key code in the app event filter.
 _TOOL_KEYS = {
     Qt.Key.Key_P: Tool.PEN,
     Qt.Key.Key_T: Tool.TEXT,
     Qt.Key.Key_E: Tool.ERASER,
     Qt.Key.Key_L: Tool.LASSO,
+    Qt.Key.Key_R: Tool.RECT_SELECT,
+    Qt.Key.Key_C: Tool.ELLIPSE_SELECT,
     Qt.Key.Key_H: Tool.PAN,
 }
 
@@ -73,7 +67,7 @@ SHORTCUTS = [
     ("[ / ]", "Decrease / increase pen size"),
     ("T", "Text tool (click page to type; Esc / Ctrl+Enter to finish)"),
     ("E", "Eraser tool"),
-    ("L", "Lasso tool (drag a selection to move it, drag its top handle to rotate; Shift snaps rotate to 15°)"),
+    ("L / R / C", "Select tools: Lasso (L), Rectangle select (R), Ellipse select (C) — drag a marquee to select; drag inside the selection to move it, drag its top handle to rotate; Shift snaps rotate to 15°"),
     ("H", "Pan tool"),
     ("Hold Space + drag", "Pan canvas temporarily"),
     ("Middle-drag", "Pan canvas"),
@@ -198,9 +192,17 @@ class MainWindow(QMainWindow):
         bar = QToolBar("Tools", self)
         self._toolbar = bar
         self.addToolBar(bar)
+
+        # --- Non-select tools (Pen, Eraser, Text, Pan) ---
+        non_select_actions: list[tuple[str, Tool, str]] = [
+            ("Pen", Tool.PEN, "P"),
+            ("Eraser", Tool.ERASER, "E"),
+            ("Text", Tool.TEXT, "T"),
+            ("Pan", Tool.PAN, "H"),
+        ]
         group = QActionGroup(self)
         group.setExclusive(True)
-        for label, tool, shortcut in _TOOL_ACTIONS:
+        for label, tool, shortcut in non_select_actions:
             action = QAction(label, self)
             action.setCheckable(True)
             action.setShortcut(shortcut)
@@ -209,6 +211,35 @@ class MainWindow(QMainWindow):
             bar.addAction(action)
             self._tool_actions[tool] = action
         self._tool_actions[Tool.PEN].setChecked(True)
+
+        # --- Selection tools dropdown ---
+        self._select_tool_button: QToolButton | None = QToolButton(self)
+        self._select_tool_button.setText("Select")
+        self._select_tool_button.setToolTip("Selection tool")
+        self._select_tool_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+
+        select_actions: list[tuple[str, Tool, str]] = [
+            ("Lasso", Tool.LASSO, "L"),
+            ("Rect select", Tool.RECT_SELECT, "R"),
+            ("Ellipse select", Tool.ELLIPSE_SELECT, "C"),
+        ]
+
+        select_menu = QMenu(self._select_tool_button)
+        select_group2 = QActionGroup(select_menu)
+        select_group2.setExclusive(True)
+
+        for label, tool, shortcut in select_actions:
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setShortcut(shortcut)
+            action.triggered.connect(lambda _checked, t=tool: self._canvas.set_tool(t))
+            select_group2.addAction(action)
+            select_menu.addAction(action)
+
+        self._select_tool_button.setMenu(select_menu)
+        bar.addWidget(self._select_tool_button)
+
+        # ---- separator + OCR action ----
         bar.addSeparator()
         self._ocr_action = QAction("Convert to text", self)
         self._ocr_action.setShortcut(QKeySequence("Ctrl+T"))

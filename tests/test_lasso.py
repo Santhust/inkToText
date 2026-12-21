@@ -1,5 +1,12 @@
+import pytest
+
 from inktotext.model import Page, Point, Stroke
-from inktotext.model.geometry import point_in_polygon, strokes_inside_polygon
+from inktotext.model.geometry import (
+    ellipse_polygon,
+    point_in_polygon,
+    rect_polygon,
+    strokes_inside_polygon,
+)
 
 SQUARE = [Point(0, 0), Point(100, 0), Point(100, 100), Point(0, 100)]
 
@@ -42,3 +49,30 @@ def test_exactly_half_is_not_selected():
 def test_degenerate_polygon_selects_nothing():
     page = Page(strokes=[Stroke(points=[Point(10, 10)])])
     assert strokes_inside_polygon(page, [Point(0, 0), Point(5, 5)]) == []
+
+
+def test_rect_polygon_normalizes_any_drag_direction():
+    expected = [Point(0, 0), Point(100, 0), Point(100, 100), Point(0, 100)]
+    assert rect_polygon(Point(0, 0), Point(100, 100)) == expected
+    assert rect_polygon(Point(100, 100), Point(0, 0)) == expected
+    assert rect_polygon(Point(100, 0), Point(0, 100)) == expected
+    assert strokes_inside_polygon(
+        Page(strokes=[Stroke(points=[Point(50, 50)])]), expected)
+
+
+def test_ellipse_polygon_points_lie_on_curve():
+    poly = ellipse_polygon(Point(0, 0), Point(200, 100))
+    assert len(poly) == 48
+    for p in poly:
+        value = ((p.x - 100) / 100) ** 2 + ((p.y - 50) / 50) ** 2
+        assert value == pytest.approx(1.0)
+    assert point_in_polygon(Point(100, 50), poly)
+    assert not point_in_polygon(Point(5, 5), poly)  # inside bbox corner, outside ellipse
+    # drag direction does not matter
+    assert ellipse_polygon(Point(200, 100), Point(0, 0)) == poly
+
+
+def test_ellipse_polygon_degenerate_is_empty():
+    assert ellipse_polygon(Point(10, 10), Point(10, 10)) == []
+    assert ellipse_polygon(Point(0, 0), Point(0, 100)) == []
+    assert ellipse_polygon(Point(0, 0), Point(100, 0)) == []
