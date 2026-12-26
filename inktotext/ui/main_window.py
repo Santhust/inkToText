@@ -10,8 +10,9 @@ from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap, QUndoStack
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QCheckBox, QColorDialog, QDialog, QDialogButtonBox,
-    QDockWidget, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QAbstractSpinBox, QApplication, QCheckBox, QColorDialog, QDialog,
+    QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFileDialog,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
     QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit, QToolBar,
     QToolButton, QVBoxLayout, QWidget,
@@ -279,11 +280,28 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(redo_action)
         self._redo_action = redo_action
         edit_menu.addSeparator()
+        self._cut_action = self._action(
+            "Cut", "Ctrl+X", self._canvas.cut_selection)
+        edit_menu.addAction(self._cut_action)
+        self._copy_action = self._action(
+            "Copy", "Ctrl+C", self._canvas.copy_selection)
+        edit_menu.addAction(self._copy_action)
+        self._paste_action = self._action(
+            "Paste", "Ctrl+V", self._canvas.paste_selection)
+        edit_menu.addAction(self._paste_action)
+        edit_menu.addAction(self._action(
+            "Select All", "Ctrl+A", self._canvas.select_all))
+        edit_menu.addSeparator()
         self._delete_action = self._action(
             "Delete selection", "Del", self._canvas.delete_selection)
         edit_menu.addAction(self._delete_action)
-        edit_menu.addAction(self._action(
-            "Select All", "Ctrl+A", self._canvas.select_all))
+        edit_menu.addSeparator()
+        self._recolor_action = self._action(
+            "Recolor Selection…", "", self._recolor_selection)
+        edit_menu.addAction(self._recolor_action)
+        self._resize_action = self._action(
+            "Resize Selection…", "", self._resize_selection)
+        edit_menu.addAction(self._resize_action)
         if self._ocr_action is not None:
             edit_menu.addAction(self._ocr_action)
         edit_menu.addSeparator()
@@ -711,9 +729,25 @@ class MainWindow(QMainWindow):
                 self._text_size_spin.blockSignals(False)
 
     def _on_selection_changed(self, count: int) -> None:
+        has_selection = count > 0
+        has_ink = bool(self._canvas.selected_strokes())
+        for action in (self._cut_action, self._copy_action, self._delete_action,
+                       self._recolor_action, self._resize_action):
+            if action is not None:
+                action.setEnabled(has_selection)
+        if self._recolor_action is not None:
+            self._recolor_action.setEnabled(has_selection and has_ink)
+        if self._resize_action is not None:
+            self._resize_action.setEnabled(has_selection and has_ink)
+        # Paste is enabled when the clipboard holds text (the paste method
+        # validates the JSON payload itself).
+        if self._paste_action is not None:
+            clipboard = QApplication.clipboard()
+            mime = clipboard.mimeData() if clipboard else None
+            self._paste_action.setEnabled(
+                has_selection is not None and mime is not None
+                and mime.hasText())
         if self._ocr_action is not None:
-            # OCR needs ink; a text-only selection is already text.
-            has_ink = bool(self._canvas.selected_strokes())
             self._ocr_action.setEnabled(has_ink and self._ocr_thread is None)
 
     def _convert_selection(self) -> None:
@@ -791,6 +825,28 @@ class MainWindow(QMainWindow):
         self._ocr_worker = None
         self._set_ocr_options_enabled(True)
         self._on_selection_changed(len(self._canvas.selected_strokes()))
+
+    def _recolor_selection(self) -> None:
+        """Prompt for a color and recolor all selected strokes."""
+        if not self._canvas.selected_strokes():
+            return
+        chosen = QColorDialog.getColor(
+            QColor(self._canvas.pen_color), self, "Recolor selection")
+        if chosen.isValid():
+            self._canvas.recolor_selection(chosen.name())
+
+    def _resize_selection(self) -> None:
+        """Prompt for a width and resize all selected strokes."""
+        if not self._canvas.selected_strokes():
+            return
+        current = self._canvas.pen_size
+        width, ok = QInputDialog.getDouble(
+            self, "Resize selection",
+            "Base width (scene units):",
+            current, 0.1, 100.0, 1,
+        )
+        if ok:
+            self._canvas.resize_selection(width)
 
     def _build_page_blocks(self, blocks: list[OCRBlock], x: float, y: float,
                            color: str, font_size: float,

@@ -68,6 +68,8 @@ class UpdateStrokesCommand(QUndoCommand):
             if stroke is None:
                 continue
             stroke.points = list(snapshot.points)
+            stroke.color = snapshot.color
+            stroke.base_width = snapshot.base_width
             self._on_changed(stroke)
 
     def redo(self) -> None:

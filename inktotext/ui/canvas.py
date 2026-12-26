@@ -4,8 +4,10 @@ commands. It never builds model objects from rendered items.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
+import uuid
 from contextlib import contextmanager
 import os
 import time
@@ -82,6 +84,7 @@ class CanvasView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)  # panning handled manually
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self._tool = Tool.PEN
         self._pen_color = "#111111"
@@ -960,6 +963,311 @@ class CanvasView(QGraphicsView):
         if item := self._items.get(stroke.id):
             item.rebuild()
 
+    # ---------------------------------------------------------- nudge
+    def _nudge_selection(self, dx: float, dy: float) -> None:
+        """Move the current selection by (dx, dy), clamped to page bounds,
+        and commit as one undo step."""
+        if not self._selected:
+            return
+
+        page_rect = self._page_rect()
+
+        # Compute overall bounds of the selection for clamping.
+        bounds = None
+        for s in self.selected_strokes():
+            sb = points_bounds(s.points)
+            if sb:
+                bounds = (
+                    sb
+                    if bounds is None
+                    else (
+                        min(bounds[0], sb[0]),
+                        min(bounds[1], sb[1]),
+                        max(bounds[2], sb[2]),
+                        max(bounds[3], sb[3]),
+                    )
+                )
+        for t in self.selected_texts():
+            item = self._text_items.get(t.id)
+            if item is not None:
+                r = item.sceneBoundingRect()
+                tb = (r.left(), r.top(), r.right(), r.bottom())
+                bounds = (
+                    tb
+                    if bounds is None
+                    else (
+                        min(bounds[0], tb[0]),
+                        min(bounds[1], tb[1]),
+                        max(bounds[2], tb[2]),
+                        max(bounds[3], tb[3]),
+                    )
+                )
+        for i in self.selected_images():
+            item = self._image_items.get(i.id)
+            if item is not None:
+                r = item.sceneBoundingRect()
+                ib = (r.left(), r.top(), r.right(), r.bottom())
+                bounds = (
+                    ib
+                    if bounds is None
+                    else (
+                        min(bounds[0], ib[0]),
+                        min(bounds[1], ib[1]),
+                        max(bounds[2], ib[2]),
+                        max(bounds[3], ib[3]),
+                    )
+                )
+
+        if bounds is not None:
+            min_x, min_y, max_x, max_y = bounds
+            dx = max(page_rect.left() - min_x, min(dx, page_rect.right() - max_x))
+            dy = max(page_rect.top() - min_y, min(dy, page_rect.bottom() - max_y))
+
+        if dx == 0.0 and dy == 0.0:
+            return
+
+        stack = self._undo_stack
+        commands = []
+
+        # Strokes: translate points, reset visual offset so model drives position.
+        before_strokes: list[Stroke] = []
+        after_strokes: list[Stroke] = []
+        for sid in sorted(self._selected):
+            s = self._page.get_stroke(sid)
+            if s is None:
+                continue
+            before_strokes.append(s)
+            moved = s.copy()
+            moved.points = translate_points(s.points, dx, dy)
+            after_strokes.append(moved)
+            if item := self._items.get(sid):
+                item.setPos(0.0, 0.0)
+        if after_strokes:
+            commands.append(
+                UpdateStrokesCommand(
+                    self._page, before_strokes, after_strokes,
+                    self._on_stroke_changed, "Nudge selection",
+                )
+            )
+
+        # Texts: move block origin and visual item.
+        for tid in sorted(self._selected):
+            t = self._page.get_text(tid)
+            if t is None:
+                continue
+            before = t.copy()
+            after = t.copy()
+            after.x += dx
+            after.y += dy
+            commands.append(
+                UpdateTextCommand(
+                    self._page, before, after, self._on_text_changed
+                )
+            )
+            if titem := self._text_items.get(tid):
+                titem.setPos(titem.pos().x() + dx, titem.pos().y() + dy)
+
+        # Images: move block origin and visual item.
+        for iid in sorted(self._selected):
+            im = self._page.get_image(iid)
+            if im is None:
+                continue
+            before = im.copy()
+            after = im.copy()
+            after.x += dx
+            after.y += dy
+            commands.append(
+                UpdateImageCommand(
+                    self._page, before, after, self._on_image_changed
+                )
+            )
+            if iitem := self._image_items.get(iid):
+                iitem.setPos(iitem.pos().x() + dx, iitem.pos().y() + dy)
+
+        if commands:
+            if len(commands) == 1:
+                stack.push(commands[0])
+            else:
+                stack.beginMacro("Nudge selection")
+                for cmd in commands:
+                    stack.push(cmd)
+                stack.endMacro()
+
+        self._sync_selection_overlay()
+
+    # ---------------------------------------------------------- copy/paste
+    def _selection_payload(self) -> str:
+        """Serialize the current selection to a JSON string."""
+        payload: dict = {"strokes": [], "texts": [], "images": []}
+        for s in self.selected_strokes():
+            payload["strokes"].append(s.to_dict())
+        for t in self.selected_texts():
+            payload["texts"].append(t.to_dict())
+        for i in self.selected_images():
+            payload["images"].append(i.to_dict())
+        return json.dumps(payload)
+
+    @staticmethod
+    def _offset_points(points: list[Point], dx: float, dy: float) -> list[Point]:
+        return [Point(p.x + dx, p.y + dy, p.pressure, p.timestamp) for p in points]
+
+    def paste_selection(self, offset: tuple[float, float] = (20.0, 20.0)) -> None:
+        """Paste a previously copied selection, offset by ``offset`` scene
+        units, generating fresh IDs for everything."""
+        clipboard = QApplication.clipboard()
+        mime = clipboard.mimeData()
+        if not mime or not mime.hasText():
+            return
+        try:
+            payload = json.loads(mime.text())
+        except (json.JSONDecodeError, ValueError):
+            return
+
+        dx, dy = offset
+        stack = self._undo_stack
+        commands = []
+
+        # Strokes: new IDs, translated points.
+        new_strokes = []
+        for sd in payload.get("strokes", []):
+            stroke = Stroke.from_dict(sd)
+            stroke.id = uuid.uuid4().hex
+            stroke.points = self._offset_points(stroke.points, dx, dy)
+            new_strokes.append(stroke)
+            self._page.add_stroke(stroke)
+            commands.append(
+                AddStrokeCommand(
+                    self._page, stroke, self._on_stroke_added,
+                    self._on_stroke_removed,
+                )
+            )
+
+        # Texts: new IDs, translated origin.
+        new_texts = []
+        for td in payload.get("texts", []):
+            block = TextBlock.from_dict(td)
+            block.id = uuid.uuid4().hex
+            block.x += dx
+            block.y += dy
+            new_texts.append(block)
+            self._page.add_text(block)
+            commands.append(
+                AddTextCommand(
+                    self._page, block, self._on_text_added,
+                    self._on_text_removed,
+                )
+            )
+
+        # Images: new IDs, translated origin.
+        new_images = []
+        for id_ in payload.get("images", []):
+            block = ImageBlock.from_dict(id_)
+            block.id = uuid.uuid4().hex
+            block.x += dx
+            block.y += dy
+            new_images.append(block)
+            self._page.add_image(block)
+            commands.append(
+                AddImageCommand(
+                    self._page, block, self._on_image_added,
+                    self._on_image_removed,
+                )
+            )
+
+        if commands:
+            if len(commands) == 1:
+                stack.push(commands[0])
+            else:
+                stack.beginMacro("Paste selection")
+                for cmd in commands:
+                    stack.push(cmd)
+                stack.endMacro()
+
+        # Select the newly pasted content.
+        new_ids = {s.id for s in new_strokes} | {t.id for t in new_texts} | {
+            i.id for i in new_images
+        }
+        self._apply_selection(new_ids)
+        self._dirty = True
+
+    def copy_selection(self) -> None:
+        """Copy the current selection to the clipboard as JSON."""
+        if not self._selected:
+            return
+        QApplication.clipboard().setText(self._selection_payload())
+
+    def cut_selection(self) -> None:
+        """Copy the current selection to the clipboard, then delete it."""
+        if not self._selected:
+            return
+        self.copy_selection()
+        self.delete_selection()
+
+    # ---------------------------------------------------------- edit strokes
+    def recolor_selection(self, color: str) -> None:
+        """Change the color of all selected strokes, as one undo step."""
+        strokes = [self._page.get_stroke(sid) for sid in self._selected]
+        strokes = [s for s in strokes if s is not None]
+        if not strokes:
+            return
+        before = [s.copy() for s in strokes]
+        after = []
+        for s in strokes:
+            moved = s.copy()
+            moved.color = color
+            after.append(moved)
+        stack = self._undo_stack
+        if len(after) == 1:
+            stack.push(
+                UpdateStrokesCommand(
+                    self._page, before, after, self._on_stroke_changed,
+                    "Recolor selection",
+                )
+            )
+        else:
+            stack.beginMacro("Recolor selection")
+            for b, a in zip(before, after):
+                stack.push(
+                    UpdateStrokesCommand(
+                        self._page, [b], [a], self._on_stroke_changed,
+                        "Recolor selection",
+                    )
+                )
+            stack.endMacro()
+        self._dirty = True
+
+    def resize_selection(self, base_width: float) -> None:
+        """Change the base width of all selected strokes, as one undo step."""
+        strokes = [self._page.get_stroke(sid) for sid in self._selected]
+        strokes = [s for s in strokes if s is not None]
+        if not strokes:
+            return
+        before = [s.copy() for s in strokes]
+        after = []
+        for s in strokes:
+            moved = s.copy()
+            moved.base_width = base_width
+            after.append(moved)
+        stack = self._undo_stack
+        if len(after) == 1:
+            stack.push(
+                UpdateStrokesCommand(
+                    self._page, before, after, self._on_stroke_changed,
+                    "Resize selection",
+                )
+            )
+        else:
+            stack.beginMacro("Resize selection")
+            for b, a in zip(before, after):
+                stack.push(
+                    UpdateStrokesCommand(
+                        self._page, [b], [a], self._on_stroke_changed,
+                        "Resize selection",
+                    )
+                )
+            stack.endMacro()
+        self._dirty = True
+
     # ---------------------------------------------------------- typed text
     def _on_text_added(self, block: TextBlock) -> None:
         if item := self._text_items.get(block.id):
@@ -1768,6 +2076,33 @@ class CanvasView(QGraphicsView):
         if event.key() == Qt.Key.Key_Space:
             self._space_down = True
             event.accept()
+            return
+        # Arrow keys nudge the current selection (when not mid-drag).
+        if (
+            self._selected
+            and not self._sel_drag
+            and not self._editing_item
+            and event.key()
+            in (
+                Qt.Key.Key_Left,
+                Qt.Key.Key_Right,
+                Qt.Key.Key_Up,
+                Qt.Key.Key_Down,
+            )
+        ):
+            step = 25.0 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 5.0
+            dx, dy = 0.0, 0.0
+            if event.key() == Qt.Key.Key_Left:
+                dx = -step
+            elif event.key() == Qt.Key.Key_Right:
+                dx = step
+            elif event.key() == Qt.Key.Key_Up:
+                dy = -step
+            elif event.key() == Qt.Key.Key_Down:
+                dy = step
+            self._nudge_selection(dx, dy)
+            event.accept()
+            return
         else:
             super().keyPressEvent(event)
 
