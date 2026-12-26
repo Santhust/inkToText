@@ -40,6 +40,29 @@ def _pen_style(style: str) -> Qt.PenStyle:
     }.get(style, Qt.PenStyle.SolidLine)
 
 
+def _dash_pattern(style: str, width: float,
+                  pen_width: float | None = None) -> list[float]:
+    """Qt dash-pattern values, which are multiplied by the pen width at
+    render time. Desired dash lengths (scene units) are derived from the
+    stroke's nominal *width* so dashes stay sensible at any pen size,
+    then divided by the actual *pen_width* (the highlight pass draws
+    wider, but must keep the same absolute dash lengths/phase)."""
+    w = float(width)
+    divisor = float(pen_width) if pen_width else w
+    if divisor <= 0:
+        return []
+    if style == "dashed":
+        lengths = [max(14.0, 3.5 * w), max(9.0, 2.0 * w)]
+    elif style == "dotted":
+        lengths = [0.1, max(7.0, 1.6 * w)]  # near-zero on = round-cap dot
+    elif style == "dash_dot":
+        lengths = [max(22.0, 5.0 * w), max(9.0, 2.0 * w),
+                   0.1, max(9.0, 2.0 * w)]
+    else:
+        return []
+    return [length / divisor for length in lengths]
+
+
 def _pen(color: QColor, width: float, style: str = "solid") -> QPen:
     pen = QPen(color)
     pen.setWidthF(width)
@@ -123,6 +146,34 @@ class StrokeItem(QGraphicsItemGroup):
         if not stroke.points:
             return
         settings = self._settings
+        if stroke.style != "solid":
+            # Styled strokes render as ONE path: Qt restarts the dash
+            # pattern at every item, so per-segment items (each shorter
+            # than one dash) would look solid, and the smoothed filled
+            # outline cannot be dashed at all. Trade-off: a single path
+            # has one pen width, so pressure variation along the stroke
+            # is flattened to the nominal (default-pressure) width.
+            pts = path_builder.dedupe_points(
+                stroke.points, settings.render_dedupe_distance)
+            if len(pts) == 1:
+                yield self._dot(pts[0], color, segment_width(
+                    stroke, pts[0], pts[0], settings) * factor)
+                return
+            path = QPainterPath(QPointF(pts[0].x, pts[0].y))
+            for p in pts[1:]:
+                path.lineTo(QPointF(p.x, p.y))
+            item = QGraphicsPathItem(path)
+            nominal = settings.width_at(settings.default_pressure,
+                                        stroke.base_width)
+            pen = _pen(color, nominal * factor, stroke.style)
+            # Lengths from the un-highlighted width, divided by the actual
+            # (possibly highlighted) pen width, so both passes share the
+            # same absolute dash lengths and phase.
+            pen.setDashPattern(_dash_pattern(stroke.style, nominal,
+                                             nominal * factor))
+            item.setPen(pen)
+            yield item
+            return
         if settings.render_smoothing:
             lo, hi = settings.effective_range(stroke.base_width)
             outline = path_builder.outline_polygon(
