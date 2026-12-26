@@ -1390,8 +1390,13 @@ class CanvasView(QGraphicsView):
     def _update_shape_item(self, point: Point) -> None:
         if self._shape_item is None or self._select_anchor is None:
             return
-        rect = QRectF(self._select_anchor.x, self._select_anchor.y,
-                      point.x, point.y).normalized()
+        # Two corners: anchor (press point) and current pointer. A press
+        # with no drag yields a zero-size rect; the marquee grows from
+        # zero as the pointer moves (any direction, via normalized()).
+        rect = QRectF(
+            QPointF(self._select_anchor.x, self._select_anchor.y),
+            QPointF(point.x, point.y),
+        ).normalized()
         self._shape_item.setRect(rect)
 
     def _remove_shape_item(self) -> None:
