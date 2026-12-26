@@ -771,11 +771,41 @@ class CanvasView(QGraphicsView):
                 kind = "move"
         if kind is None:
             return False
+        drag_strokes = list(self.selected_strokes())
+        drag_texts = list(self.selected_texts())
+        drag_images = list(self.selected_images())
+        # Compute the overall bounds of the selected content so the move
+        # drag can be clamped to keep the selection inside the page rect.
+        bounds = None
+        for s in drag_strokes:
+            sb = points_bounds(s.points)
+            if sb:
+                bounds = sb if bounds is None else (
+                    min(bounds[0], sb[0]), min(bounds[1], sb[1]),
+                    max(bounds[2], sb[2]), max(bounds[3], sb[3]))
+        for t in drag_texts:
+            item = self._text_items.get(t.id)
+            if item is not None:
+                r = item.sceneBoundingRect()
+                tb = (r.left(), r.top(), r.right(), r.bottom())
+                bounds = tb if bounds is None else (
+                    min(bounds[0], tb[0]), min(bounds[1], tb[1]),
+                    max(bounds[2], tb[2]), max(bounds[3], tb[3]))
+        for i in drag_images:
+            item = self._image_items.get(i.id)
+            if item is not None:
+                r = item.sceneBoundingRect()
+                ib = (r.left(), r.top(), r.right(), r.bottom())
+                bounds = ib if bounds is None else (
+                    min(bounds[0], ib[0]), min(bounds[1], ib[1]),
+                    max(bounds[2], ib[2]), max(bounds[3], ib[3]))
+
         self._sel_drag = {
             "kind": kind, "source": source, "start": point,
-            "strokes": {s.id: s.copy() for s in self.selected_strokes()},
-            "texts": {t.id: t.copy() for t in self.selected_texts()},
-            "images": {i.id: i.copy() for i in self.selected_images()},
+            "strokes": {s.id: s.copy() for s in drag_strokes},
+            "texts": {t.id: t.copy() for t in drag_texts},
+            "images": {i.id: i.copy() for i in drag_images},
+            "bounds": bounds,  # (min_x, min_y, max_x, max_y) or None
             "center": (center.x(), center.y()),
             "start_angle": math.degrees(math.atan2(point.y - center.y(),
                                                    point.x - center.x())),
@@ -793,28 +823,28 @@ class CanvasView(QGraphicsView):
             if not drag["moved"] and dx * dx + dy * dy < SEL_MOVE_THRESHOLD_SQ:
                 return True
             drag["moved"] = True
-            drag["dx"], drag["dy"] = dx, dy
+            # Clamp the delta so the whole selection stays within the page.
+            bounds = drag.get("bounds")
             page_rect = self._page_rect()
+            if bounds is not None:
+                min_x, min_y, max_x, max_y = bounds
+                dx = max(page_rect.left() - min_x,
+                         min(dx, page_rect.right() - max_x))
+                dy = max(page_rect.top() - min_y,
+                         min(dy, page_rect.bottom() - max_y))
+            drag["dx"], drag["dy"] = dx, dy
             for sid in drag["strokes"]:
                 if item := self._items.get(sid):
-                    new_x = max(page_rect.left(), min(dx, page_rect.right()))
-                    new_y = max(page_rect.top(), min(dy, page_rect.bottom()))
-                    item.setPos(new_x, new_y)
+                    item.setPos(dx, dy)
             for tid, orig in drag["texts"].items():
                 if titem := self._text_items.get(tid):
-                    new_x = max(page_rect.left(), min(orig.x + dx, page_rect.right()))
-                    new_y = max(page_rect.top(), min(orig.y + dy, page_rect.bottom()))
-                    titem.setPos(new_x, new_y)
+                    titem.setPos(orig.x + dx, orig.y + dy)
             for iid, orig in drag.get("images", {}).items():
                 if iitem := self._image_items.get(iid):
-                    new_x = max(page_rect.left(), min(orig.x + dx, page_rect.right()))
-                    new_y = max(page_rect.top(), min(orig.y + dy, page_rect.bottom()))
-                    iitem.setPos(new_x, new_y)
+                    iitem.setPos(orig.x + dx, orig.y + dy)
             for overlay in (self._sel_box_item, self._sel_handle_item):
                 if overlay is not None:
-                    new_x = max(page_rect.left(), min(dx, page_rect.right()))
-                    new_y = max(page_rect.top(), min(dy, page_rect.bottom()))
-                    overlay.setPos(new_x, new_y)
+                    overlay.setPos(dx, dy)
         else:  # rotate
             cx, cy = drag["center"]
             angle = math.degrees(math.atan2(point.y - cy, point.x - cx)) \
