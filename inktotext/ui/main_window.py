@@ -826,7 +826,7 @@ class MainWindow(QMainWindow):
         self._set_ocr_options_enabled(True)
         self._on_selection_changed(len(self._canvas.selected_strokes()))
 
-    def _recolor_selection(self) -> None:
+    def _recolor_selection(self, _checked: bool = False) -> None:
         """Prompt for a color and recolor all selected strokes."""
         if not self._canvas.selected_strokes():
             return
@@ -835,7 +835,7 @@ class MainWindow(QMainWindow):
         if chosen.isValid():
             self._canvas.recolor_selection(chosen.name())
 
-    def _resize_selection(self) -> None:
+    def _resize_selection(self, _checked: bool = False) -> None:
         """Prompt for a width and resize all selected strokes."""
         if not self._canvas.selected_strokes():
             return

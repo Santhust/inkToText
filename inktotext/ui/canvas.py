@@ -1111,9 +1111,13 @@ class CanvasView(QGraphicsView):
     def _offset_points(points: list[Point], dx: float, dy: float) -> list[Point]:
         return [Point(p.x + dx, p.y + dy, p.pressure, p.timestamp) for p in points]
 
-    def paste_selection(self, offset: tuple[float, float] = (20.0, 20.0)) -> None:
+    def paste_selection(self, offset: tuple[float, float] | None = None) -> None:
         """Paste a previously copied selection, offset by ``offset`` scene
-        units, generating fresh IDs for everything."""
+        units, generating fresh IDs for everything. ``offset`` defaults to
+        (20, 20) when called from a menu/shortcut (which passes a bool)."""
+        if not isinstance(offset, (tuple, list)):
+            offset = (20.0, 20.0)
+        dx, dy = offset
         clipboard = QApplication.clipboard()
         mime = clipboard.mimeData()
         if not mime or not mime.hasText():
@@ -1123,7 +1127,6 @@ class CanvasView(QGraphicsView):
         except (json.JSONDecodeError, ValueError):
             return
 
-        dx, dy = offset
         stack = self._undo_stack
         commands = []
 
