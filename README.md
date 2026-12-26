@@ -27,6 +27,7 @@ python -m pytest -q       # model / lasso / JSON — no display needed
 | Eraser | `E` | Removes whole strokes touched. Also: the tablet's eraser end (if your pen has one), or hold the pen's barrel/side button while drawing to erase temporarily (button must be mapped to Right Click in your Wacom settings) |
 | Lasso | `L` | Loop around strokes; those with >50% of points inside get selected. Drag inside the selection box to move it (typed text included); drag the handle above the box to rotate the strokes around its centre (Shift snaps to 15°; typed text stays put). `Esc` mid-drag cancels |
 | Pan | `H` | Or middle-drag, or hold Space and drag, in any tool |
+| Shapes | `Shift+R` / `Shift+C` / `Shift+L` | Toolbar **Shapes** dropdown (or Shift+R/C/L): drag on the page to draw a rectangle, ellipse, or straight line in the pen color/size. Hold `Shift` while dragging for a square/circle or a 45°-snapped line; `Esc` cancels mid-drag. Shapes are ordinary strokes — they save, export, undo, lasso-select, erase, and restyle like hand-drawn ink |
 
 - **Ctrl+wheel** zooms at the cursor. **Ctrl+0** fits the page, **Ctrl+1** zooms to 100%. Plain wheel pans up/down; **Shift+wheel** pans left/right.
 - **Ctrl+Z / Ctrl+Y** undo/redo (add stroke, erase, delete selection).

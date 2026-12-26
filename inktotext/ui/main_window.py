@@ -30,7 +30,7 @@ from inktotext.ocr.settings import (
     openai_api_key,
     resolve_debug_dir,
 )
-from inktotext.ui.canvas import CanvasView, Tool
+from inktotext.ui.canvas import SHAPE_TOOLS, CanvasView, Tool
 from inktotext.ui.image_item import fit_size, math_pixmap
 from inktotext.ui.ocr_worker import OCRWorker
 from inktotext.ui.preferences_dialog import PreferencesDialog
@@ -69,6 +69,7 @@ SHORTCUTS = [
     ("T", "Text tool (click page to type; Esc / Ctrl+Enter to finish)"),
     ("E", "Eraser tool"),
     ("L / R / C", "Select tools: Lasso (L), Rectangle select (R), Ellipse select (C) — drag a marquee to select; drag inside the selection to move it, drag its top handle to rotate; Shift snaps rotate to 15°"),
+    ("Shift+L / Shift+R / Shift+C", "Shape tools: Line (Shift+L), Rectangle (Shift+R), Ellipse (Shift+C) — drag on the page to draw; hold Shift while dragging for a square/circle or a 45°-snapped line; Esc cancels mid-drag"),
     ("H", "Pan tool"),
     ("Hold Space + drag", "Pan canvas temporarily"),
     ("Middle-drag", "Pan canvas"),
@@ -239,6 +240,34 @@ class MainWindow(QMainWindow):
 
         self._select_tool_button.setMenu(select_menu)
         bar.addWidget(self._select_tool_button)
+
+        # --- Shape tools dropdown ---
+        self._shape_tool_button: QToolButton | None = QToolButton(self)
+        self._shape_tool_button.setText("Shapes")
+        self._shape_tool_button.setToolTip("Shape tool")
+        self._shape_tool_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+
+        shape_actions: list[tuple[str, Tool, str]] = [
+            ("Rectangle", Tool.RECT, "Shift+R"),
+            ("Ellipse", Tool.ELLIPSE, "Shift+C"),
+            ("Line", Tool.LINE, "Shift+L"),
+        ]
+
+        shape_menu = QMenu(self._shape_tool_button)
+        shape_group = QActionGroup(shape_menu)
+        shape_group.setExclusive(True)
+
+        for label, tool, shortcut in shape_actions:
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setShortcut(shortcut)
+            action.triggered.connect(lambda _checked, t=tool: self._canvas.set_tool(t))
+            shape_group.addAction(action)
+            shape_menu.addAction(action)
+            self._tool_actions[tool] = action
+
+        self._shape_tool_button.setMenu(shape_menu)
+        bar.addWidget(self._shape_tool_button)
 
         # ---- separator + OCR action ----
         bar.addSeparator()
@@ -697,7 +726,13 @@ class MainWindow(QMainWindow):
         """
         if event.type() != QEvent.Type.KeyPress or event.isAutoRepeat():
             return False
-        tool = _TOOL_KEYS.get(event.key())
+        # Shift+R/C/L draw shapes; plain R/C/L select (see _TOOL_KEYS).
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            tool = {Qt.Key.Key_R: Tool.RECT,
+                    Qt.Key.Key_C: Tool.ELLIPSE,
+                    Qt.Key.Key_L: Tool.LINE}.get(event.key())
+        else:
+            tool = _TOOL_KEYS.get(event.key())
         bracket = event.key() in (Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight)
         if tool is None and not bracket:
             return False
@@ -713,7 +748,7 @@ class MainWindow(QMainWindow):
         if self._in_text_field():
             return False
         if bracket:
-            if self._canvas.tool is not Tool.PEN:
+            if self._canvas.tool is not Tool.PEN and self._canvas.tool not in SHAPE_TOOLS:
                 return False
             factor = 1.15 if event.key() == Qt.Key.Key_BracketRight else 1.0 / 1.15
             size = round(min(20.0, max(0.5, self._canvas.pen_size * factor)), 2)

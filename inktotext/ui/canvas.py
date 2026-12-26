@@ -18,13 +18,13 @@ from PySide6.QtGui import (
     QBrush, QColor, QCursor, QMouseEvent, QPainter, QPen, QPolygonF, QTabletEvent, QTransform, QUndoStack, QWheelEvent,
 )
 from PySide6.QtWidgets import (
-    QApplication, QGraphicsEllipseItem, QGraphicsPolygonItem, QGraphicsRectItem,
+    QApplication, QGraphicsEllipseItem, QGraphicsLineItem, QGraphicsPolygonItem, QGraphicsRectItem,
     QGraphicsScene, QGraphicsView,
 )
 
 from inktotext.io.pdf_export import export_pdf as render_pdf_to_file
 from inktotext.io.png_export import export_png as render_png_to_file
-from inktotext.model.geometry import ellipse_polygon, point_in_polygon, point_in_rect_expanded, points_bounds, rect_polygon, rotate_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
+from inktotext.model.geometry import constrain_shape_point, ellipse_polygon, point_in_polygon, point_in_rect_expanded, points_bounds, rect_polygon, rotate_points, shape_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
 from inktotext.model.types import ImageBlock, Page, Point, Stroke, TextBlock
 from inktotext.ui.commands import AddImageCommand, AddStrokeCommand, AddTextCommand, RemoveImagesCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateImageCommand, UpdateStrokesCommand, UpdateTextCommand
 from inktotext.ui.cursor import make_eraser_cursor, make_pointer_cursor
@@ -59,9 +59,13 @@ class Tool(Enum):
     ELLIPSE_SELECT = "ellipse_select"
     PAN = "pan"
     TEXT = "text"
+    RECT = "rect"
+    ELLIPSE = "ellipse"
+    LINE = "line"
 
 
 SELECT_TOOLS = frozenset({Tool.LASSO, Tool.RECT_SELECT, Tool.ELLIPSE_SELECT})
+SHAPE_TOOLS = frozenset({Tool.RECT, Tool.ELLIPSE, Tool.LINE})
 
 
 class CanvasView(QGraphicsView):
@@ -123,6 +127,8 @@ class CanvasView(QGraphicsView):
         self._select_anchor: Point | None = None  # rect/ellipse drag start
         self._select_current: Point | None = None
         self._shape_item = None  # live rect/ellipse marquee preview
+        self._shape_anchor: Point | None = None  # shape-tool drag start
+        self._shape_current: Point | None = None
         # selection overlay + move/rotate drag (select tools only)
         self._sel_box_item: QGraphicsRectItem | None = None
         self._sel_handle_item: QGraphicsEllipseItem | None = None
@@ -344,7 +350,7 @@ class CanvasView(QGraphicsView):
             # Circle sized to the actual eraser brush footprint.
             self._apply_cursor(make_eraser_cursor(int(ERASER_RADIUS_PX * 2)),
                                reassert=True)
-        elif tool in SELECT_TOOLS:
+        elif tool in SELECT_TOOLS or tool in SHAPE_TOOLS:
             self._apply_cursor(QCursor(Qt.CursorShape.CrossCursor),
                                reassert=True)
         elif tool is Tool.TEXT:
@@ -593,6 +599,13 @@ class CanvasView(QGraphicsView):
         """Return True if *point* lies inside the page rect (0,0,w,h)."""
         rect = self._page_rect()
         return rect.contains(point.x, point.y)
+
+    def _clamp_to_page(self, point: Point) -> Point:
+        """Nearest point inside the page rect (shape drags clamp to the
+        page edge instead of freezing like the marquee tools)."""
+        return Point(min(max(point.x, 0.0), self._page.width),
+                     min(max(point.y, 0.0), self._page.height),
+                     point.pressure, point.timestamp)
 
     def _rebuild_scene(self) -> None:
         self._scene.clear()
@@ -1884,8 +1897,24 @@ class CanvasView(QGraphicsView):
             self._shape_item.setZValue(4)
             self._scene.addItem(self._shape_item)
             self._update_shape_item(first)
+        elif mode in SHAPE_TOOLS:
+            self._shape_anchor = first
+            self._shape_current = first
+            pen_color = QColor(self._pen_color)
+            if mode is Tool.RECT:
+                self._shape_item = QGraphicsRectItem()
+            elif mode is Tool.ELLIPSE:
+                self._shape_item = QGraphicsEllipseItem()
+            else:
+                self._shape_item = QGraphicsLineItem()
+            self._shape_item.setPen(QPen(pen_color, self._pen_size))
+            if mode is not Tool.LINE:  # QGraphicsLineItem has no brush
+                self._shape_item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+            self._shape_item.setZValue(4)
+            self._scene.addItem(self._shape_item)
+            self._update_shape_item(first)
 
-    def _continue(self, point: Point) -> None:
+    def _continue(self, point: Point, constrain: bool = False) -> None:
         # Gate points to the page rect; ignore points outside while a tool mode is active.
         if not self._page_contains(point):
             # If the stroke was already started inside, just stop adding points;
@@ -1893,7 +1922,10 @@ class CanvasView(QGraphicsView):
             if self._mode is Tool.PEN and self._building is not None:
                 return
             # For other modes, simply ignore the out-of-page point.
-            if self._mode is Tool.ERASER                     or self._mode is Tool.LASSO                     or self._mode in SELECT_TOOLS:
+            # Shape drags are the exception: they clamp to the page edge.
+            if self._mode in SHAPE_TOOLS:
+                point = self._clamp_to_page(point)
+            elif self._mode is Tool.ERASER or self._mode is Tool.LASSO or self._mode in SELECT_TOOLS:
                 return
             # mode is None or something else — fall through (should not happen here)
         if self._mode is Tool.PEN and self._building is not None:
@@ -1914,6 +1946,13 @@ class CanvasView(QGraphicsView):
                 self._update_lasso_item()
         elif self._mode in SELECT_TOOLS:  # rect / ellipse marquee drag
             self._select_current = point
+            self._update_shape_item(point)
+        elif self._mode in SHAPE_TOOLS:  # rect / ellipse / line drag
+            if constrain and self._shape_anchor is not None:
+                point = constrain_shape_point(
+                    self._mode.value, self._shape_anchor, point)
+                point = self._clamp_to_page(point)
+            self._shape_current = point
             self._update_shape_item(point)
 
     def _log_stroke_stats(self, stroke: Stroke) -> None:
@@ -1985,6 +2024,21 @@ class CanvasView(QGraphicsView):
             self._lasso_points = []
             self._select_anchor = self._select_current = None
             self._finish_selection(polygon)
+        elif self._mode in SHAPE_TOOLS:
+            self._remove_shape_item()
+            anchor, current, mode = self._shape_anchor, self._shape_current, self._mode
+            self._shape_anchor = self._shape_current = None
+            if anchor is not None and current is not None:
+                points = shape_points(mode.value, anchor, current)
+                if points:
+                    stroke = Stroke(points=points, color=self._pen_color,
+                                     base_width=self._pen_size)
+                    labels = {Tool.RECT: "Add rectangle",
+                              Tool.ELLIPSE: "Add ellipse",
+                              Tool.LINE: "Add line"}
+                    self._undo_stack.push(AddStrokeCommand(
+                        self._page, stroke, self._on_stroke_added,
+                        self._on_stroke_removed, labels[mode]))
         self._mode, self._input_source = None, None
 
     def _cancel_in_progress(self) -> None:
@@ -2004,6 +2058,7 @@ class CanvasView(QGraphicsView):
         self._last_raw_point = None
         self._lasso_points = []
         self._select_anchor = self._select_current = None
+        self._shape_anchor = self._shape_current = None
         self._mode = self._input_source = None
         self._panning = False
 
@@ -2028,13 +2083,17 @@ class CanvasView(QGraphicsView):
         self._apply_selection(selected)
 
     def _update_shape_item(self, point: Point) -> None:
-        if self._shape_item is None or self._select_anchor is None:
+        # Anchor is the marquee start for select tools, the drag start for
+        # shape tools. A press with no drag yields a zero-size preview; it
+        # grows as the pointer moves (any direction, via normalized()).
+        anchor = self._shape_anchor if self._mode in SHAPE_TOOLS else self._select_anchor
+        if self._shape_item is None or anchor is None:
             return
-        # Two corners: anchor (press point) and current pointer. A press
-        # with no drag yields a zero-size rect; the marquee grows from
-        # zero as the pointer moves (any direction, via normalized()).
+        if isinstance(self._shape_item, QGraphicsLineItem):
+            self._shape_item.setLine(anchor.x, anchor.y, point.x, point.y)
+            return
         rect = QRectF(
-            QPointF(self._select_anchor.x, self._select_anchor.y),
+            QPointF(anchor.x, anchor.y),
             QPointF(point.x, point.y),
         ).normalized()
         self._shape_item.setRect(rect)
@@ -2201,7 +2260,9 @@ class CanvasView(QGraphicsView):
             elif self._sel_drag is not None and self._sel_drag["source"] == "tablet":
                 self._sel_move(point, event.modifiers())
             elif self._mode is not None and self._input_source == "tablet":
-                self._continue_tablet(point, barrel_held, eraser_tip)
+                self._continue_tablet(point, barrel_held, eraser_tip,
+                                      constrain=bool(event.modifiers()
+                                                     & Qt.KeyboardModifier.ShiftModifier))
             elif self._mode is None:
                 # Hovering: reclaim cursor if Wayland reset it; force the
                 # re-send (throttled) because a compositor-side tablet
@@ -2222,7 +2283,8 @@ class CanvasView(QGraphicsView):
             elif self._mode is not None and self._input_source == "tablet":
                 self._finish()
 
-    def _continue_tablet(self, point: Point, barrel_held: bool, eraser_tip: bool) -> None:
+    def _continue_tablet(self, point: Point, barrel_held: bool, eraser_tip: bool,
+                         constrain: bool = False) -> None:
         """Tablet move with possible barrel-button transitions mid-contact."""
         if self._mode is Tool.PEN and barrel_held and not eraser_tip:
             # Barrel pressed mid-stroke: throw the ink away, start erasing.
@@ -2235,7 +2297,7 @@ class CanvasView(QGraphicsView):
             self._begin_pen(point)
             self._resumed_after_barrel = True
         else:
-            self._continue(point)
+            self._continue(point, constrain=constrain)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if time.monotonic() - self._last_tablet_at < 0.05:
@@ -2287,7 +2349,9 @@ class CanvasView(QGraphicsView):
             event.accept()
         elif self._mode is not None and self._input_source == "mouse":
             self._continue(self._to_point(
-                event.position(), MOUSE_PRESSURE, int(event.timestamp())))
+                event.position(), MOUSE_PRESSURE, int(event.timestamp())),
+                constrain=bool(event.modifiers()
+                               & Qt.KeyboardModifier.ShiftModifier))
             event.accept()
         else:
             self._ensure_cursor()
@@ -2363,6 +2427,10 @@ class CanvasView(QGraphicsView):
             # Focused text item normally consumes keys first; if the view
             # sees them anyway, forward so typing still works.
             super().keyPressEvent(event)
+            return
+        if event.key() == Qt.Key.Key_Escape and self._mode in SHAPE_TOOLS:
+            self._cancel_in_progress()
+            event.accept()
             return
         if event.key() == Qt.Key.Key_Escape and self._sel_drag is not None:
             self._sel_cancel()

@@ -16,8 +16,9 @@ ImageSyncCallback = Callable[[ImageBlock], None]
 
 class AddStrokeCommand(QUndoCommand):
     def __init__(self, page: Page, stroke: Stroke,
-                 on_added: SyncCallback, on_removed: SyncCallback) -> None:
-        super().__init__("Add stroke")
+                 on_added: SyncCallback, on_removed: SyncCallback,
+                 text: str = "Add stroke") -> None:
+        super().__init__(text)
         self._page, self._stroke = page, stroke
         self._on_added, self._on_removed = on_added, on_removed
 

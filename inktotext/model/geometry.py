@@ -131,6 +131,106 @@ def ellipse_polygon(a: Point, b: Point, segments: int = 48) -> list[Point]:
     ]
 
 
+def _unit_towards(a: Point, b: Point) -> tuple[float, float]:
+    dx, dy = b.x - a.x, b.y - a.y
+    length = math.hypot(dx, dy)
+    if length == 0:
+        return (0.0, 0.0)
+    return (dx / length, dy / length)
+
+
+def _shape_pt(x: float, y: float) -> Point:
+    """Shape points carry mid pressure so the rendered width is exactly the
+    stroke's base_width (uniform, unlike hand-drawn pressure variation)."""
+    return Point(x, y, 0.5, 0)
+
+
+def rect_stroke_points(a: Point, b: Point) -> list[Point]:
+    """Closed rectangle outline spanning corners *a* and *b* (any drag
+    direction), as stroke points with the first point repeated to close.
+
+    Points are planted ~2 scene units either side of every corner so the
+    render-time midpoint smoothing rounds the corner by <1 unit instead of
+    cutting it across the neighbouring midpoints. [] when degenerate."""
+    x0, x1 = min(a.x, b.x), max(a.x, b.x)
+    y0, y1 = min(a.y, b.y), max(a.y, b.y)
+    if x0 == x1 or y0 == y1:
+        return []
+    corners = [Point(x0, y0), Point(x1, y0), Point(x1, y1), Point(x0, y1)]
+    points: list[Point] = []
+    for i, corner in enumerate(corners):
+        prev, nxt = corners[i - 1], corners[(i + 1) % 4]
+        ux, uy = _unit_towards(corner, prev)
+        d = min(2.0, math.hypot(prev.x - corner.x, prev.y - corner.y) / 4.0)
+        points.append(_shape_pt(corner.x + ux * d, corner.y + uy * d))
+        points.append(_shape_pt(corner.x, corner.y))
+        ux, uy = _unit_towards(corner, nxt)
+        d = min(2.0, math.hypot(nxt.x - corner.x, nxt.y - corner.y) / 4.0)
+        points.append(_shape_pt(corner.x + ux * d, corner.y + uy * d))
+    points.append(points[0])
+    return points
+
+
+def ellipse_stroke_points(a: Point, b: Point) -> list[Point]:
+    """Closed ellipse outline inscribed in the rect spanning *a* and *b*,
+    with the first point repeated to close. Segment count grows with the
+    perimeter (48-256) so large ellipses stay smooth under smoothing.
+    [] when degenerate."""
+    if a.x == b.x or a.y == b.y:
+        return []
+    cx, cy = (a.x + b.x) / 2.0, (a.y + b.y) / 2.0
+    rx, ry = abs(b.x - a.x) / 2.0, abs(b.y - a.y) / 2.0
+    perimeter = math.pi * (3.0 * (rx + ry)
+                           - math.sqrt((3.0 * rx + ry) * (rx + 3.0 * ry)))
+    segments = max(48, min(256, int(perimeter / 20.0)))
+    points = [_shape_pt(cx + rx * math.cos(2.0 * math.pi * i / segments),
+                         cy + ry * math.sin(2.0 * math.pi * i / segments))
+              for i in range(segments)]
+    points.append(points[0])
+    return points
+
+
+def line_stroke_points(a: Point, b: Point) -> list[Point]:
+    """Straight segment *a*->*b*. [] for a zero-length click."""
+    if a.x == b.x and a.y == b.y:
+        return []
+    return [_shape_pt(a.x, a.y), _shape_pt(b.x, b.y)]
+
+
+def shape_points(kind: str, a: Point, b: Point) -> list[Point]:
+    """Stroke points for a dragged shape: kind is Tool value
+    ("rect" | "ellipse" | "line"). [] for unknown kind / degenerate drag."""
+    if kind == "rect":
+        return rect_stroke_points(a, b)
+    if kind == "ellipse":
+        return ellipse_stroke_points(a, b)
+    if kind == "line":
+        return line_stroke_points(a, b)
+    return []
+
+
+def constrain_shape_point(kind: str, anchor: Point, point: Point) -> Point:
+    """Shift-drag constraint from *anchor* to *point*: square/circle for
+    rect/ellipse (side = larger axis, drag signs preserved), 45-degree
+    angle snap for line (length preserved)."""
+    dx, dy = point.x - anchor.x, point.y - anchor.y
+    if kind in ("rect", "ellipse"):
+        side = max(abs(dx), abs(dy))
+        sx = 1.0 if dx >= 0 else -1.0
+        sy = 1.0 if dy >= 0 else -1.0
+        return Point(anchor.x + sx * side, anchor.y + sy * side,
+                     point.pressure, point.timestamp)
+    if kind == "line":
+        length = math.hypot(dx, dy)
+        if length == 0:
+            return point
+        rad = math.radians(snap_angle(math.degrees(math.atan2(dy, dx)), 45.0))
+        return Point(anchor.x + length * math.cos(rad),
+                     anchor.y + length * math.sin(rad),
+                     point.pressure, point.timestamp)
+    return point
+
+
 def strokes_inside_polygon(
     page: Page, polygon: list[Point], min_fraction: float = 0.5
 ) -> list[Stroke]:
