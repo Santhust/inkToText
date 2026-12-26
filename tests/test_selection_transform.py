@@ -22,7 +22,8 @@ def test_translate_preserves_meta_and_relative_geometry():
 def test_rotate_zero_is_identity():
     pts = _pts()
     out = rotate_points(pts, 50.0, 25.0, 0.0)
-    assert [(p.x, p.y) for p in out] == pytest.approx([(p.x, p.y) for p in pts])
+    for a, b in zip(pts, out):
+        assert (b.x, b.y) == pytest.approx((a.x, a.y))
 
 
 def test_rotate_90_clockwise_on_screen():
