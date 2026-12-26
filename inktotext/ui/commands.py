@@ -150,6 +150,7 @@ class UpdateTextCommand(QUndoCommand):
 def _apply_image(block: ImageBlock, snapshot: ImageBlock) -> None:
     block.x, block.y = snapshot.x, snapshot.y
     block.width, block.height = snapshot.width, snapshot.height
+    block.rotation = snapshot.rotation
     block.metadata = dict(snapshot.metadata)
 
 

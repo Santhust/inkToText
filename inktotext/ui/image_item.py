@@ -59,6 +59,7 @@ class ImageItem(QGraphicsPixmapItem):
 
     def sync_from_block(self) -> None:
         self.setPos(self._block.x, self._block.y)
+        self.setRotation(self._block.rotation)
         latex = str(self._block.metadata.get("latex", "") or "")
         display = bool(self._block.metadata.get("display", False))
         color = str(self._block.metadata.get("color", "#111111"))

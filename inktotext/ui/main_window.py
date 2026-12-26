@@ -308,6 +308,12 @@ class MainWindow(QMainWindow):
         self._style_action = self._action(
             "Style Selection…", "", self._style_selection)
         edit_menu.addAction(self._style_action)
+        self._resize_image_action = self._action(
+            "Resize Image…", "", self._resize_image)
+        edit_menu.addAction(self._resize_image_action)
+        self._rotate_image_action = self._action(
+            "Rotate Image…", "", self._rotate_image)
+        edit_menu.addAction(self._rotate_image_action)
         edit_menu.addSeparator()
         self._duplicate_action = self._action(
             "Duplicate Selection", "Ctrl+D", self._duplicate_selection)
@@ -741,9 +747,11 @@ class MainWindow(QMainWindow):
     def _on_selection_changed(self, count: int) -> None:
         has_selection = count > 0
         has_ink = bool(self._canvas.selected_strokes())
+        has_image = bool(self._canvas.selected_images())
         for action in (self._cut_action, self._copy_action, self._delete_action,
                        self._recolor_action, self._resize_action,
                        self._opacity_action, self._style_action,
+                       self._resize_image_action, self._rotate_image_action,
                        self._duplicate_action):
             if action is not None:
                 action.setEnabled(has_selection)
@@ -755,6 +763,10 @@ class MainWindow(QMainWindow):
             self._opacity_action.setEnabled(has_selection and has_ink)
         if self._style_action is not None:
             self._style_action.setEnabled(has_selection and has_ink)
+        if self._resize_image_action is not None:
+            self._resize_image_action.setEnabled(has_selection and has_image)
+        if self._rotate_image_action is not None:
+            self._rotate_image_action.setEnabled(has_selection and has_image)
         # Paste is enabled when the clipboard holds text (the paste method
         # validates the JSON payload itself).
         if self._paste_action is not None:
@@ -885,6 +897,35 @@ class MainWindow(QMainWindow):
             self, "Style selection", "Line style:", styles, 0, False)
         if ok and style:
             self._canvas.style_selection(style)
+
+    def _resize_image(self, _checked: bool = False) -> None:
+        if not self._canvas.selected_images():
+            return
+        current_w = self._canvas.selected_images()[0].width
+        current_h = self._canvas.selected_images()[0].height
+        width, ok = QInputDialog.getDouble(
+            self, "Resize image", "Width (scene units):",
+            current_w, 1.0, 10000.0, 1,
+        )
+        if not ok:
+            return
+        height, ok = QInputDialog.getDouble(
+            self, "Resize image", "Height (scene units):",
+            current_h, 1.0, 10000.0, 1,
+        )
+        if ok:
+            self._canvas.resize_selected_images(width, height)
+
+    def _rotate_image(self, _checked: bool = False) -> None:
+        if not self._canvas.selected_images():
+            return
+        current = self._canvas.selected_images()[0].rotation
+        angle, ok = QInputDialog.getDouble(
+            self, "Rotate image", "Rotation (degrees):",
+            current, 0.0, 360.0, 1,
+        )
+        if ok:
+            self._canvas.rotate_selected_images(angle)
 
     def _duplicate_selection(self, _checked: bool = False) -> None:
         self._canvas.duplicate_selection()

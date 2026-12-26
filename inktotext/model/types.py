@@ -144,18 +144,20 @@ class ImageBlock:
     y: float = 0.0
     width: float = 0.0
     height: float = 0.0
+    rotation: float = 0.0
     metadata: dict = field(default_factory=dict)
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def __post_init__(self) -> None:
         for name in ("x", "y", "width", "height"):
             object.__setattr__(self, name, max(0.0, float(getattr(self, name))))
+        self.rotation = float(self.rotation) % 360.0
         if not isinstance(self.metadata, dict):
             self.metadata = {}
 
     def copy(self) -> "ImageBlock":
         return ImageBlock(x=self.x, y=self.y, width=self.width,
-                          height=self.height,
+                          height=self.height, rotation=self.rotation,
                           metadata=dict(self.metadata), id=self.id)
 
     def to_dict(self) -> dict:
@@ -165,6 +167,7 @@ class ImageBlock:
             "y": self.y,
             "width": self.width,
             "height": self.height,
+            "rotation": self.rotation,
             "metadata": dict(self.metadata),
         }
 
@@ -176,6 +179,7 @@ class ImageBlock:
             y=float(data.get("y", 0.0)),
             width=float(data.get("width", 0.0)),
             height=float(data.get("height", 0.0)),
+            rotation=float(data.get("rotation", 0.0)),
             metadata=dict(meta) if isinstance(meta, dict) else {},
             id=data.get("id") or uuid.uuid4().hex,
         )

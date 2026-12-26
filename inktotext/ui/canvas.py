@@ -1342,6 +1342,108 @@ class CanvasView(QGraphicsView):
         self.copy_selection()
         self.paste_selection(offset=(20.0, 20.0))
 
+    def resize_image(self, image_id: str, width: float, height: float) -> None:
+        """Resize an image block, as one undo step."""
+        block = self._page.get_image(image_id)
+        if block is None:
+            return
+        before = block.copy()
+        after = block.copy()
+        after.width = width
+        after.height = height
+        stack = self._undo_stack
+        stack.push(
+            UpdateImageCommand(
+                self._page, before, after, self._on_image_changed
+            )
+        )
+        self._dirty = True
+
+    def rotate_image(self, image_id: str, angle: float) -> None:
+        """Rotate an image block, as one undo step."""
+        block = self._page.get_image(image_id)
+        if block is None:
+            return
+        before = block.copy()
+        after = block.copy()
+        after.rotation = angle
+        stack = self._undo_stack
+        stack.push(
+            UpdateImageCommand(
+                self._page, before, after, self._on_image_changed
+            )
+        )
+        self._dirty = True
+
+    # Selection-level image operations
+    def resize_selected_images(self, width: float, height: float) -> None:
+        """Resize all selected images, as one undo step."""
+        images = [self._page.get_image(iid) for iid in self._selected]
+        images = [i for i in images if i is not None]
+        if not images:
+            return
+        stack = self._undo_stack
+        if len(images) == 1:
+            stack.push(
+                UpdateImageCommand(
+                    self._page, images[0].copy(),
+                    self._make_resized_image(images[0], width, height),
+                    self._on_image_changed,
+                )
+            )
+        else:
+            stack.beginMacro("Resize images")
+            for im in images:
+                stack.push(
+                    UpdateImageCommand(
+                        self._page, im.copy(),
+                        self._make_resized_image(im, width, height),
+                        self._on_image_changed,
+                    )
+                )
+            stack.endMacro()
+        self._dirty = True
+
+    def _make_resized_image(self, im: ImageBlock, width: float,
+                            height: float) -> ImageBlock:
+        after = im.copy()
+        after.width = width
+        after.height = height
+        return after
+
+    def rotate_selected_images(self, angle: float) -> None:
+        """Rotate all selected images, as one undo step."""
+        images = [self._page.get_image(iid) for iid in self._selected]
+        images = [i for i in images if i is not None]
+        if not images:
+            return
+        stack = self._undo_stack
+        if len(images) == 1:
+            stack.push(
+                UpdateImageCommand(
+                    self._page, images[0].copy(),
+                    self._make_rotated_image(images[0], angle),
+                    self._on_image_changed,
+                )
+            )
+        else:
+            stack.beginMacro("Rotate images")
+            for im in images:
+                stack.push(
+                    UpdateImageCommand(
+                        self._page, im.copy(),
+                        self._make_rotated_image(im, angle),
+                        self._on_image_changed,
+                    )
+                )
+            stack.endMacro()
+        self._dirty = True
+
+    def _make_rotated_image(self, im: ImageBlock, angle: float) -> ImageBlock:
+        after = im.copy()
+        after.rotation = angle
+        return after
+
     # ---------------------------------------------------------- typed text
     def _on_text_added(self, block: TextBlock) -> None:
         if item := self._text_items.get(block.id):
