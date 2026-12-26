@@ -63,6 +63,7 @@ class StrokeItem(QGraphicsItemGroup):
             self.rebuild()
             return
         color = QColor(self._stroke.color)
+        color.setAlphaF(self._stroke.opacity)
         if self._prev is None:
             width = segment_width(self._stroke, point, point, self._settings)
             self.addToGroup(self._dot(point, color, width))
@@ -93,7 +94,9 @@ class StrokeItem(QGraphicsItemGroup):
         if self._highlighted:
             for item in self._items_for(stroke, HIGHLIGHT_COLOR, HIGHLIGHT_WIDTH_FACTOR):
                 self.addToGroup(item)
-        for item in self._items_for(stroke, QColor(stroke.color), 1.0):
+        color = QColor(stroke.color)
+        color.setAlphaF(stroke.opacity)
+        for item in self._items_for(stroke, color, 1.0):
             self.addToGroup(item)
         self._prev = stroke.points[-1] if stroke.points else None
 

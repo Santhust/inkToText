@@ -70,6 +70,7 @@ class UpdateStrokesCommand(QUndoCommand):
             stroke.points = list(snapshot.points)
             stroke.color = snapshot.color
             stroke.base_width = snapshot.base_width
+            stroke.opacity = snapshot.opacity
             self._on_changed(stroke)
 
     def redo(self) -> None:

@@ -1271,6 +1271,45 @@ class CanvasView(QGraphicsView):
             stack.endMacro()
         self._dirty = True
 
+    def opacity_selection(self, opacity: float) -> None:
+        """Change the opacity of all selected strokes, as one undo step."""
+        strokes = [self._page.get_stroke(sid) for sid in self._selected]
+        strokes = [s for s in strokes if s is not None]
+        if not strokes:
+            return
+        before = [s.copy() for s in strokes]
+        after = []
+        for s in strokes:
+            moved = s.copy()
+            moved.opacity = opacity
+            after.append(moved)
+        stack = self._undo_stack
+        if len(after) == 1:
+            stack.push(
+                UpdateStrokesCommand(
+                    self._page, before, after, self._on_stroke_changed,
+                    "Opacity selection",
+                )
+            )
+        else:
+            stack.beginMacro("Opacity selection")
+            for b, a in zip(before, after):
+                stack.push(
+                    UpdateStrokesCommand(
+                        self._page, [b], [a], self._on_stroke_changed,
+                        "Opacity selection",
+                    )
+                )
+            stack.endMacro()
+        self._dirty = True
+
+    def duplicate_selection(self) -> None:
+        """Duplicate the current selection with a small offset (Ctrl+D)."""
+        if not self._selected:
+            return
+        self.copy_selection()
+        self.paste_selection(offset=(20.0, 20.0))
+
     # ---------------------------------------------------------- typed text
     def _on_text_added(self, block: TextBlock) -> None:
         if item := self._text_items.get(block.id):

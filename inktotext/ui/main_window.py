@@ -302,6 +302,13 @@ class MainWindow(QMainWindow):
         self._resize_action = self._action(
             "Resize Selection…", "", self._resize_selection)
         edit_menu.addAction(self._resize_action)
+        self._opacity_action = self._action(
+            "Opacity Selection…", "", self._opacity_selection)
+        edit_menu.addAction(self._opacity_action)
+        edit_menu.addSeparator()
+        self._duplicate_action = self._action(
+            "Duplicate Selection", "Ctrl+D", self._duplicate_selection)
+        edit_menu.addAction(self._duplicate_action)
         if self._ocr_action is not None:
             edit_menu.addAction(self._ocr_action)
         edit_menu.addSeparator()
@@ -732,13 +739,16 @@ class MainWindow(QMainWindow):
         has_selection = count > 0
         has_ink = bool(self._canvas.selected_strokes())
         for action in (self._cut_action, self._copy_action, self._delete_action,
-                       self._recolor_action, self._resize_action):
+                       self._recolor_action, self._resize_action,
+                       self._opacity_action, self._duplicate_action):
             if action is not None:
                 action.setEnabled(has_selection)
         if self._recolor_action is not None:
             self._recolor_action.setEnabled(has_selection and has_ink)
         if self._resize_action is not None:
             self._resize_action.setEnabled(has_selection and has_ink)
+        if self._opacity_action is not None:
+            self._opacity_action.setEnabled(has_selection and has_ink)
         # Paste is enabled when the clipboard holds text (the paste method
         # validates the JSON payload itself).
         if self._paste_action is not None:
@@ -847,6 +857,21 @@ class MainWindow(QMainWindow):
         )
         if ok:
             self._canvas.resize_selection(width)
+
+    def _opacity_selection(self, _checked: bool = False) -> None:
+        """Prompt for an opacity and apply to all selected strokes."""
+        if not self._canvas.selected_strokes():
+            return
+        value, ok = QInputDialog.getDouble(
+            self, "Opacity selection",
+            "Opacity (0.0–1.0):",
+            1.0, 0.0, 1.0, 2,
+        )
+        if ok:
+            self._canvas.opacity_selection(value)
+
+    def _duplicate_selection(self, _checked: bool = False) -> None:
+        self._canvas.duplicate_selection()
 
     def _build_page_blocks(self, blocks: list[OCRBlock], x: float, y: float,
                            color: str, font_size: float,
