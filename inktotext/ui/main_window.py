@@ -282,6 +282,8 @@ class MainWindow(QMainWindow):
         self._delete_action = self._action(
             "Delete selection", "Del", self._canvas.delete_selection)
         edit_menu.addAction(self._delete_action)
+        edit_menu.addAction(self._action(
+            "Select All", "Ctrl+A", self._canvas.select_all))
         if self._ocr_action is not None:
             edit_menu.addAction(self._ocr_action)
         edit_menu.addSeparator()

@@ -451,6 +451,13 @@ class CanvasView(QGraphicsView):
                 stack.push(cmd)
             stack.endMacro()
 
+    def select_all(self) -> None:
+        """Select every stroke, text block, and image on the current page."""
+        all_ids = {s.id for s in self._page.strokes}
+        all_ids |= {t.id for t in self._page.texts}
+        all_ids |= {i.id for i in self._page.images}
+        self._apply_selection(all_ids)
+
     def replace_strokes_with_text(self, stroke_ids: list[str],
                                   block: TextBlock) -> bool:
         """OCR replace-in-place: remove ``stroke_ids`` (all must still be on
