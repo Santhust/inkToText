@@ -1342,6 +1342,125 @@ class CanvasView(QGraphicsView):
         self.copy_selection()
         self.paste_selection(offset=(20.0, 20.0))
 
+    # ---------------------------------------------------------- alignment
+    def _item_bounds(self, item_id: str) -> tuple[float, float, float, float] | None:
+        """Bounding box (min_x, min_y, max_x, max_y) of a selected item."""
+        s = self._page.get_stroke(item_id)
+        if s is not None:
+            return points_bounds(s.points)
+        t = self._page.get_text(item_id)
+        if t is not None:
+            item = self._text_items.get(t.id)
+            if item is not None:
+                r = item.sceneBoundingRect()
+                return (r.left(), r.top(), r.right(), r.bottom())
+            return (t.x, t.y, t.x, t.y)
+        im = self._page.get_image(item_id)
+        if im is not None:
+            return (im.x, im.y, im.x + im.width, im.y + im.height)
+        return None
+
+    def align_selection(self, mode: str) -> None:
+        """Align selected items. mode in {left, center, right, top, middle, bottom}."""
+        if not self._selected:
+            return
+        # Compute group bounds.
+        all_bounds = [self._item_bounds(sid) for sid in self._selected]
+        all_bounds = [b for b in all_bounds if b is not None]
+        if not all_bounds:
+            return
+        group_min_x = min(b[0] for b in all_bounds)
+        group_max_x = max(b[2] for b in all_bounds)
+        group_min_y = min(b[1] for b in all_bounds)
+        group_max_y = max(b[3] for b in all_bounds)
+        group_cx = (group_min_x + group_max_x) / 2.0
+        group_cy = (group_min_y + group_max_y) / 2.0
+
+        stack = self._undo_stack
+        commands = []
+
+        for sid in sorted(self._selected):
+            b = self._item_bounds(sid)
+            if b is None:
+                continue
+            min_x, min_y, max_x, max_y = b
+            cx = (min_x + max_x) / 2.0
+            cy = (min_y + max_y) / 2.0
+
+            if mode == "left":
+                dx, dy = group_min_x - min_x, 0.0
+            elif mode == "center":
+                dx, dy = group_cx - cx, 0.0
+            elif mode == "right":
+                dx, dy = group_max_x - max_x, 0.0
+            elif mode == "top":
+                dx, dy = 0.0, group_min_y - min_y
+            elif mode == "middle":
+                dx, dy = 0.0, group_cy - cy
+            elif mode == "bottom":
+                dx, dy = 0.0, group_max_y - max_y
+            else:
+                continue
+
+            # Apply to strokes.
+            s = self._page.get_stroke(sid)
+            if s is not None:
+                before = s.copy()
+                after = s.copy()
+                after.points = translate_points(s.points, dx, dy)
+                commands.append(
+                    UpdateStrokesCommand(
+                        self._page, [before], [after], self._on_stroke_changed,
+                        f"Align {mode}",
+                    )
+                )
+                if item := self._items.get(sid):
+                    item.setPos(0.0, 0.0)
+                continue
+
+            # Apply to texts.
+            t = self._page.get_text(sid)
+            if t is not None:
+                before = t.copy()
+                after = t.copy()
+                after.x += dx
+                after.y += dy
+                commands.append(
+                    UpdateTextCommand(
+                        self._page, before, after, self._on_text_changed
+                    )
+                )
+                if titem := self._text_items.get(sid):
+                    titem.setPos(titem.pos().x() + dx, titem.pos().y() + dy)
+                continue
+
+            # Apply to images.
+            im = self._page.get_image(sid)
+            if im is not None:
+                before = im.copy()
+                after = im.copy()
+                after.x += dx
+                after.y += dy
+                commands.append(
+                    UpdateImageCommand(
+                        self._page, before, after, self._on_image_changed
+                    )
+                )
+                if iitem := self._image_items.get(sid):
+                    iitem.setPos(iitem.pos().x() + dx, iitem.pos().y() + dy)
+                continue
+
+        if commands:
+            if len(commands) == 1:
+                stack.push(commands[0])
+            else:
+                stack.beginMacro(f"Align {mode}")
+                for cmd in commands:
+                    stack.push(cmd)
+                stack.endMacro()
+        self._sync_selection_overlay()
+        self._dirty = True
+
     def resize_image(self, image_id: str, width: float, height: float) -> None:
         """Resize an image block, as one undo step."""
         block = self._page.get_image(image_id)

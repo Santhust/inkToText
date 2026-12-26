@@ -314,6 +314,15 @@ class MainWindow(QMainWindow):
         self._rotate_image_action = self._action(
             "Rotate Image…", "", self._rotate_image)
         edit_menu.addAction(self._rotate_image_action)
+        # Alignment submenu
+        align_menu = edit_menu.addMenu("Align")
+        for label, mode in (
+            ("Align Left", "left"), ("Align Center", "center"),
+            ("Align Right", "right"), ("Align Top", "top"),
+            ("Align Middle", "middle"), ("Align Bottom", "bottom"),
+        ):
+            align_menu.addAction(self._action(
+                label, "", lambda _checked=False, m=mode: self._align(m)))
         edit_menu.addSeparator()
         self._duplicate_action = self._action(
             "Duplicate Selection", "Ctrl+D", self._duplicate_selection)
@@ -926,6 +935,9 @@ class MainWindow(QMainWindow):
         )
         if ok:
             self._canvas.rotate_selected_images(angle)
+
+    def _align(self, mode: str, _checked: bool = False) -> None:
+        self._canvas.align_selection(mode)
 
     def _duplicate_selection(self, _checked: bool = False) -> None:
         self._canvas.duplicate_selection()
