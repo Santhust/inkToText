@@ -41,17 +41,20 @@ class Stroke:
     color: str = "#111111"
     base_width: float = DEFAULT_BASE_WIDTH  # scene units at pressure ~0.5
     opacity: float = 1.0  # 0.0-1.0
+    style: str = "solid"  # solid, dashed, dotted, dash_dot
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def __post_init__(self) -> None:
         self.base_width = min(100.0, max(0.1, float(self.base_width)))
         self.opacity = min(1.0, max(0.0, float(self.opacity)))
+        if self.style not in ("solid", "dashed", "dotted", "dash_dot"):
+            self.style = "solid"
 
     def copy(self) -> "Stroke":
         """Snapshot with the same id (Points are immutable, list is not)."""
         return Stroke(points=list(self.points), color=self.color,
                       base_width=self.base_width, opacity=self.opacity,
-                      id=self.id)
+                      style=self.style, id=self.id)
 
     def to_dict(self) -> dict:
         return {
@@ -59,6 +62,7 @@ class Stroke:
             "color": self.color,
             "base_width": self.base_width,
             "opacity": self.opacity,
+            "style": self.style,
             "points": [p.to_list() for p in self.points],
         }
 
@@ -80,6 +84,7 @@ class Stroke:
             color=data.get("color", "#111111"),
             base_width=base_width,
             opacity=float(data.get("opacity", 1.0)),
+            style=data.get("style", "solid"),
             id=data.get("id") or uuid.uuid4().hex,
         )
 

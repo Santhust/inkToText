@@ -31,9 +31,19 @@ def segment_width(stroke: Stroke, p1: Point, p2: Point,
                                stroke.base_width)
 
 
-def _pen(color: QColor, width: float) -> QPen:
+def _pen_style(style: str) -> Qt.PenStyle:
+    return {
+        "solid": Qt.PenStyle.SolidLine,
+        "dashed": Qt.PenStyle.DashLine,
+        "dotted": Qt.PenStyle.DotLine,
+        "dash_dot": Qt.PenStyle.DashDotLine,
+    }.get(style, Qt.PenStyle.SolidLine)
+
+
+def _pen(color: QColor, width: float, style: str = "solid") -> QPen:
     pen = QPen(color)
     pen.setWidthF(width)
+    pen.setStyle(_pen_style(style))
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     return pen
@@ -69,7 +79,7 @@ class StrokeItem(QGraphicsItemGroup):
             self.addToGroup(self._dot(point, color, width))
             self._live_path = QPainterPath(QPointF(point.x, point.y))
             self._live_path_item = QGraphicsPathItem(self._live_path)
-            self._live_path_item.setPen(_pen(color, width))
+            self._live_path_item.setPen(_pen(color, width, self._stroke.style))
             self.addToGroup(self._live_path_item)
         else:
             assert self._live_path is not None and self._live_path_item is not None
@@ -140,12 +150,12 @@ class StrokeItem(QGraphicsItemGroup):
             return
         for a, b in zip(pts, pts[1:]):
             line = QGraphicsLineItem(a.x, a.y, b.x, b.y)
-            line.setPen(_pen(color, segment_width(stroke, a, b, settings) * factor))
+            line.setPen(_pen(color, segment_width(stroke, a, b, settings) * factor, stroke.style))
             yield line
 
     def _dot(self, point: Point, color: QColor, width: float) -> QGraphicsEllipseItem:
         r = width / 2.0
         item = QGraphicsEllipseItem(point.x - r, point.y - r, 2 * r, 2 * r)
-        item.setPen(_pen(color, 0))
+        item.setPen(_pen(color, 0, self._stroke.style))
         item.setBrush(color)
         return item

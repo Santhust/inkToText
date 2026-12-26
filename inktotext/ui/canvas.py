@@ -1303,6 +1303,38 @@ class CanvasView(QGraphicsView):
             stack.endMacro()
         self._dirty = True
 
+    def style_selection(self, style: str) -> None:
+        """Change the line style of all selected strokes, as one undo step."""
+        strokes = [self._page.get_stroke(sid) for sid in self._selected]
+        strokes = [s for s in strokes if s is not None]
+        if not strokes:
+            return
+        before = [s.copy() for s in strokes]
+        after = []
+        for s in strokes:
+            moved = s.copy()
+            moved.style = style
+            after.append(moved)
+        stack = self._undo_stack
+        if len(after) == 1:
+            stack.push(
+                UpdateStrokesCommand(
+                    self._page, before, after, self._on_stroke_changed,
+                    "Style selection",
+                )
+            )
+        else:
+            stack.beginMacro("Style selection")
+            for b, a in zip(before, after):
+                stack.push(
+                    UpdateStrokesCommand(
+                        self._page, [b], [a], self._on_stroke_changed,
+                        "Style selection",
+                    )
+                )
+            stack.endMacro()
+        self._dirty = True
+
     def duplicate_selection(self) -> None:
         """Duplicate the current selection with a small offset (Ctrl+D)."""
         if not self._selected:

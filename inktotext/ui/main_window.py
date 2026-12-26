@@ -305,6 +305,9 @@ class MainWindow(QMainWindow):
         self._opacity_action = self._action(
             "Opacity Selection…", "", self._opacity_selection)
         edit_menu.addAction(self._opacity_action)
+        self._style_action = self._action(
+            "Style Selection…", "", self._style_selection)
+        edit_menu.addAction(self._style_action)
         edit_menu.addSeparator()
         self._duplicate_action = self._action(
             "Duplicate Selection", "Ctrl+D", self._duplicate_selection)
@@ -740,7 +743,8 @@ class MainWindow(QMainWindow):
         has_ink = bool(self._canvas.selected_strokes())
         for action in (self._cut_action, self._copy_action, self._delete_action,
                        self._recolor_action, self._resize_action,
-                       self._opacity_action, self._duplicate_action):
+                       self._opacity_action, self._style_action,
+                       self._duplicate_action):
             if action is not None:
                 action.setEnabled(has_selection)
         if self._recolor_action is not None:
@@ -749,6 +753,8 @@ class MainWindow(QMainWindow):
             self._resize_action.setEnabled(has_selection and has_ink)
         if self._opacity_action is not None:
             self._opacity_action.setEnabled(has_selection and has_ink)
+        if self._style_action is not None:
+            self._style_action.setEnabled(has_selection and has_ink)
         # Paste is enabled when the clipboard holds text (the paste method
         # validates the JSON payload itself).
         if self._paste_action is not None:
@@ -869,6 +875,16 @@ class MainWindow(QMainWindow):
         )
         if ok:
             self._canvas.opacity_selection(value)
+
+    def _style_selection(self, _checked: bool = False) -> None:
+        """Prompt for a line style and apply to all selected strokes."""
+        if not self._canvas.selected_strokes():
+            return
+        styles = ["solid", "dashed", "dotted", "dash_dot"]
+        style, ok = QInputDialog.getItem(
+            self, "Style selection", "Line style:", styles, 0, False)
+        if ok and style:
+            self._canvas.style_selection(style)
 
     def _duplicate_selection(self, _checked: bool = False) -> None:
         self._canvas.duplicate_selection()
