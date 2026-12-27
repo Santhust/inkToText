@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from inktotext.io.pdf_export import export_pdf as render_pdf_to_file
 from inktotext.io.png_export import export_png as render_png_to_file
+from inktotext.io.svg_export import export_svg, export_svg_pages
 from inktotext.model.geometry import StrokeSpatialIndex, constrain_shape_point, ellipse_polygon, point_in_polygon, point_in_rect_expanded, points_bounds, rect_polygon, rotate_points, shape_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
 from inktotext.model.types import ImageBlock, Page, Point, Stroke, TextBlock
 from inktotext.ui.commands import AddImageCommand, AddStrokeCommand, AddTextCommand, RemoveImagesCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateImageCommand, UpdateStrokesCommand, UpdateTextCommand
@@ -583,6 +584,17 @@ class CanvasView(QGraphicsView):
         """Vector PDF of the page currently on screen (live scene)."""
         with self._without_selection_chrome():
             render_pdf_to_file([(self._scene, self._page_rect())], path)
+
+    def export_svg_current(self, path: str) -> None:
+        """SVG of the page currently on screen (live scene)."""
+        with self._without_selection_chrome():
+            export_svg(self._scene, self._page_rect(), path)
+
+    def export_svg_all(self, pages, path: str) -> list:
+        """One SVG file per page (see io/svg_export); returns paths."""
+        scenes = [(self._scene_for_page(page),
+                   QRectF(0, 0, page.width, page.height)) for page in pages]
+        return export_svg_pages(scenes, path)
 
     def export_pdf_all(self, pages, path: str) -> None:
         """Vector PDF with one page per model Page, in document order.

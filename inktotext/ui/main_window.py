@@ -99,6 +99,7 @@ SHORTCUTS = [
     ("Ctrl+Shift+S", "Save As"),
     ("Ctrl+E", "Export PNG"),
     ("Ctrl+Shift+E", "Export PDF (all pages; current-page PDF is in the File menu)"),
+    ("—", "Export SVG / current page as SVG (File menu; multi-page exports one SVG per page)"),
     ("Ctrl+,", "Preferences"),
     ("Ctrl+Q", "Quit"),
 ]
@@ -309,6 +310,8 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self._action("Export PNG…", "Ctrl+E", self._export_png))
         file_menu.addAction(self._action("Export PDF…", "Ctrl+Shift+E", self._export_pdf_all))
         file_menu.addAction(self._action("Export Current Page as PDF…", "", self._export_pdf_current))
+        file_menu.addAction(self._action("Export SVG…", "", self._export_svg_all))
+        file_menu.addAction(self._action("Export Current Page as SVG…", "", self._export_svg_current))
         file_menu.addAction(self._action(
             "Import PDF as Pages…", "", self._import_pdf))
         file_menu.addSeparator()
@@ -1886,5 +1889,36 @@ class MainWindow(QMainWindow):
             return
         try:
             self._canvas.export_pdf_current(path_str)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+
+    def _default_svg_path(self) -> Path:
+        return self._default_pdf_path().with_suffix(".svg")
+
+    def _export_svg_all(self) -> None:
+        path_str, _ = QFileDialog.getSaveFileName(
+            self, "Export SVG", str(self._default_svg_path()),
+            "SVG document (*.svg)")
+        if not path_str:
+            return
+        try:
+            written = self._canvas.export_svg_all(
+                self._document.pages, path_str)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        if len(written) > 1:
+            self.statusBar().showMessage(
+                f"Exported {len(written)} SVG files ({written[0].name}, "
+                f"{written[1].name}, …)", 6000)
+
+    def _export_svg_current(self) -> None:
+        path_str, _ = QFileDialog.getSaveFileName(
+            self, "Export Current Page as SVG", str(self._default_svg_path()),
+            "SVG document (*.svg)")
+        if not path_str:
+            return
+        try:
+            self._canvas.export_svg_current(path_str)
         except OSError as exc:
             QMessageBox.warning(self, "Export failed", str(exc))
