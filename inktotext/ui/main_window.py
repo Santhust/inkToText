@@ -10,9 +10,9 @@ from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap, QUndoStack
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QCheckBox, QColorDialog, QDialog,
-    QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFileDialog,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QAbstractSpinBox, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog,
+    QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
     QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit, QToolBar,
     QToolButton, QVBoxLayout, QWidget,
@@ -23,7 +23,12 @@ from inktotext.io.page_io import (
     load_recovery, recovery_file, save_document, save_recovery,
 )
 from inktotext.model.geometry import points_bounds
-from inktotext.model.types import Document, ImageBlock, Page, TextBlock
+from inktotext.io.background_media import import_pdf_pages, pixmap_to_b64
+from inktotext.model.search import SearchHit, find_in_text, search_document
+from inktotext.model.types import (
+    PAGE_SIZES, PAGE_TEMPLATES, Document, ImageBlock, Page, TextBlock,
+    mm_to_scene, scene_to_mm,
+)
 from inktotext.ocr import create_provider
 from inktotext.ocr.base import OCRBlock, OCRProvider, blocks_to_plain_text
 from inktotext.ocr.rasterize import rasterize_strokes
@@ -84,6 +89,7 @@ SHORTCUTS = [
     ("Ctrl+Shift+Z / Ctrl+Y", "Redo"),
     ("Del", "Delete lasso selection"),
     ("Ctrl+T", "Convert selection to text (OCR; optional auto-copy / replace-in-place in the OCR dock)"),
+    ("Ctrl+F", "Find text (typed text + OCR results)"),
     ("Ctrl+N", "New document"),
     ("Ctrl+Shift+N", "New page (after current)"),
     ("PgUp / PgDn", "Previous / next page"),
@@ -147,6 +153,10 @@ class MainWindow(QMainWindow):
         self._filter_action: QAction | None = None
         self._toolbar: QToolBar | None = None
         self._page_label: QLabel | None = None
+        self._pages_list: QListWidget | None = None
+        self._refreshing_pages = False
+        self._template_actions: dict[str, QAction] = {}
+        self._find_dialog: QDialog | None = None
         self._prev_page_action: QAction | None = None
         self._next_page_action: QAction | None = None
         self._delete_page_action: QAction | None = None
@@ -173,6 +183,7 @@ class MainWindow(QMainWindow):
         self._text_size_spin: QSpinBox | None = None
         self._pen_size_spin: QDoubleSpinBox | None = None
         self._pen_size_slider: QSlider | None = None
+        self._build_pages_sidebar()
         self._build_ocr_panel()
         self._build_toolbar()
         self._build_ocr_status()
@@ -298,6 +309,8 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self._action("Export PNG…", "Ctrl+E", self._export_png))
         file_menu.addAction(self._action("Export PDF…", "Ctrl+Shift+E", self._export_pdf_all))
         file_menu.addAction(self._action("Export Current Page as PDF…", "", self._export_pdf_current))
+        file_menu.addAction(self._action(
+            "Import PDF as Pages…", "", self._import_pdf))
         file_menu.addSeparator()
         file_menu.addAction(self._action("Quit", "Ctrl+Q", self.close))
 
@@ -325,6 +338,9 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self._copy_action)
         self._paste_action = self._action(
             "Paste", "Ctrl+V", self._canvas.paste_selection)
+        edit_menu.addAction(self._action(
+            "Paste Image from Clipboard", "", self._paste_image))
+        edit_menu.addAction(self._action("Find Text…", "Ctrl+F", self._open_find))
         edit_menu.addAction(self._paste_action)
         edit_menu.addAction(self._action(
             "Select All", "Ctrl+A", self._canvas.select_all))
@@ -399,6 +415,23 @@ class MainWindow(QMainWindow):
             "Next Page", "PgDown", lambda: self._switch_page(self._document.current_index + 1))
         page_menu.addAction(self._prev_page_action)
         page_menu.addAction(self._next_page_action)
+        page_menu.addSeparator()
+        template_menu = page_menu.addMenu("Template")
+        template_group = QActionGroup(self)
+        template_group.setExclusive(True)
+        for name in PAGE_TEMPLATES:
+            action = QAction(name.capitalize(), self)
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda _checked=False, t=name: self._set_page_template(t))
+            template_group.addAction(action)
+            template_menu.addAction(action)
+            self._template_actions[name] = action
+        page_menu.addAction(self._action("Page Size…", "", self._set_page_size))
+        page_menu.addAction(self._action(
+            "Set Background Image…", "", self._set_background_image))
+        page_menu.addAction(self._action(
+            "Clear Background Image", "", self._clear_background_image))
 
         help_menu = self.menuBar().addMenu("&Help")
         help_menu.addAction(self._action(
@@ -518,6 +551,41 @@ class MainWindow(QMainWindow):
         for check in (self._ocr_auto_copy_check, self._ocr_replace_check):
             if check is not None:
                 check.setEnabled(enabled)
+
+    def _build_pages_sidebar(self) -> None:
+        """Left dock with a thumbnail per page; click to switch pages."""
+        dock = QDockWidget("Pages", self)
+        dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea
+                             | Qt.DockWidgetArea.RightDockWidgetArea)
+        self._pages_list = QListWidget(dock)
+        self._pages_list.setViewMode(QListWidget.ViewMode.IconMode)
+        self._pages_list.setIconSize(QPixmap(112, 158).size())
+        self._pages_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self._pages_list.setMovement(QListWidget.Movement.Static)
+        self._pages_list.currentRowChanged.connect(self._on_thumbnail_selected)
+        dock.setWidget(self._pages_list)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+
+    def _on_thumbnail_selected(self, row: int) -> None:
+        if self._refreshing_pages or row < 0:
+            return
+        if row != self._document.current_index:
+            self._switch_page(row)
+
+    def _refresh_thumbnails(self) -> None:
+        if self._pages_list is None:
+            return
+        self._refreshing_pages = True
+        try:
+            self._pages_list.clear()
+            for index, page in enumerate(self._document.pages):
+                item = QListWidgetItem(f"Page {index + 1}")
+                item.setIcon(QIcon(self._canvas.render_thumbnail(page, width=224)))
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._pages_list.addItem(item)
+            self._pages_list.setCurrentRow(self._document.current_index)
+        finally:
+            self._refreshing_pages = False
 
     def _build_ocr_panel(self) -> None:
         dock = QDockWidget("Recognized text", self)
@@ -1313,6 +1381,10 @@ class MainWindow(QMainWindow):
         ):
             if action is not None:
                 action.setEnabled(enabled)
+        current_template = doc.current_page.template
+        for name, action in self._template_actions.items():
+            action.setChecked(name == current_template)
+        self._refresh_thumbnails()
 
     def _switch_page(self, index: int) -> None:
         if not (0 <= index < len(self._document.pages)) or index == self._document.current_index:
@@ -1392,6 +1464,187 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         return answer == QMessageBox.StandardButton.Yes
+
+    # ------------------------------------------------- templates & backgrounds
+    def _set_page_template(self, template: str) -> None:
+        page = self._document.current_page
+        if page.template == template:
+            return
+        page.template = template
+        self._mark_dirty()
+        self._canvas.set_page(page)  # rebuilds sheet (template) items
+        self._canvas.fit_page()
+        self._update_page_ui()
+
+    def _set_page_size(self) -> None:
+        page = self._document.current_page
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Page Size")
+        form = QFormLayout(dialog)
+        preset = QComboBox(dialog)
+        preset.addItems(["Custom"] + list(PAGE_SIZES))
+        width_spin = QDoubleSpinBox(dialog)
+        height_spin = QDoubleSpinBox(dialog)
+        for spin in (width_spin, height_spin):
+            spin.setRange(10.0, 2000.0)
+            spin.setDecimals(1)
+            spin.setSuffix(" mm")
+        width_spin.setValue(scene_to_mm(page.width))
+        height_spin.setValue(scene_to_mm(page.height))
+
+        def _apply_preset(name: str) -> None:
+            if name in PAGE_SIZES:
+                w, h = PAGE_SIZES[name]
+                width_spin.setValue(scene_to_mm(w))
+                height_spin.setValue(scene_to_mm(h))
+
+        preset.currentTextChanged.connect(_apply_preset)
+        form.addRow("Preset", preset)
+        form.addRow("Width", width_spin)
+        form.addRow("Height", height_spin)
+        note = QLabel("Applies to the current page only. Content outside "
+                      "the new bounds stays in the document but off-page.",
+                      dialog)
+        note.setWordWrap(True)
+        form.addRow(note)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel, dialog)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        page.width = mm_to_scene(width_spin.value())
+        page.height = mm_to_scene(height_spin.value())
+        self._mark_dirty()
+        self._canvas.set_page(page)
+        self._canvas.fit_page()
+        self._update_page_ui()
+        self.statusBar().showMessage(
+            f"Page size {width_spin.value():.0f} × {height_spin.value():.0f} mm",
+            4000)
+
+    def _set_background_image(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self, "Background image", "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp *.gif);;All files (*)")
+        if not path_str:
+            return
+        try:
+            pixmap = QPixmap(path_str)
+            if pixmap.isNull():
+                raise ValueError("not a readable image")
+            self._document.current_page.background_b64 = pixmap_to_b64(pixmap)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Background failed", str(exc))
+            return
+        self._mark_dirty()
+        self._canvas.set_page(self._document.current_page)
+        self._update_page_ui()
+        self.statusBar().showMessage("Page background set", 3000)
+
+    def _clear_background_image(self) -> None:
+        page = self._document.current_page
+        if not page.background_b64:
+            return
+        page.background_b64 = ""
+        self._mark_dirty()
+        self._canvas.set_page(page)
+        self._update_page_ui()
+
+    def _import_pdf(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self, "Import PDF as pages", "", "PDF (*.pdf)")
+        if not path_str:
+            return
+        if not self._confirm_discard():
+            return
+        try:
+            pages = import_pdf_pages(path_str)
+        except OSError as exc:
+            QMessageBox.warning(self, "Import failed", str(exc))
+            return
+        if not pages:
+            QMessageBox.warning(self, "Import failed", "PDF has no pages")
+            return
+        self._open_document(Document(pages=pages), Path(path_str))
+        self._add_recent(Path(path_str))
+        self.statusBar().showMessage(
+            f"Imported {len(pages)} page(s) from {Path(path_str).name} "
+            "as page backgrounds — now draw on them!", 6000)
+
+    def _paste_image(self) -> None:
+        pixmap = QApplication.clipboard().pixmap()
+        if pixmap.isNull():
+            self.statusBar().showMessage(
+                "Clipboard holds no image (copy an image first)", 4000)
+            return
+        page = self._document.current_page
+        max_w, max_h = page.width * 0.8, page.height * 0.8
+        scale = min(max_w / pixmap.width(), max_h / pixmap.height(), 1.0)
+        width = pixmap.width() * scale
+        height = pixmap.height() * scale
+        block = ImageBlock(
+            x=(page.width - width) / 2.0, y=(page.height - height) / 2.0,
+            width=width, height=height,
+            metadata={"png_b64": pixmap_to_b64(pixmap)})
+        self._canvas.insert_image_block(block)
+        self.statusBar().showMessage("Image pasted (drag to move)", 3000)
+
+    # ------------------------------------------------------------------- find
+    def _open_find(self) -> None:
+        if self._find_dialog is not None:
+            self._find_dialog.show()
+            self._find_dialog.raise_()
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Find Text")
+        dialog.setMinimumWidth(460)
+        layout = QVBoxLayout(dialog)
+        query_edit = QLineEdit(dialog)
+        query_edit.setPlaceholderText("Search typed text and OCR results…")
+        layout.addWidget(query_edit)
+        results = QListWidget(dialog)
+        layout.addWidget(results)
+        hits: list[SearchHit] = []
+
+        def _run() -> None:
+            nonlocal hits
+            query = query_edit.text()
+            hits = search_document(self._document, query)
+            for block in self._ocr_blocks:
+                text = "\n".join(
+                    [block.content, block.latex]
+                    + [" ".join(row) for row in block.rows]).strip()
+                if text:
+                    hits.extend(find_in_text(text, query, -1, "ocr", ""))
+            results.clear()
+            for hit in hits:
+                where = (f"page {hit.page_index + 1}" if hit.page_index >= 0
+                         else "OCR results (not inserted)")
+                item = QListWidgetItem(f"{where}: {hit.snippet}")
+                item.setData(Qt.ItemDataRole.UserRole, hit)
+                results.addItem(item)
+
+        def _go(item: QListWidgetItem) -> None:
+            hit = item.data(Qt.ItemDataRole.UserRole)
+            if hit.kind == "ocr":
+                self._ocr_dock.show()
+                dialog.hide()
+                return
+            if hit.page_index != self._document.current_index:
+                self._switch_page(hit.page_index)
+            self._canvas.reveal_element(hit.element_id)
+            dialog.hide()
+
+        query_edit.textChanged.connect(_run)
+        results.itemDoubleClicked.connect(_go)
+        results.itemClicked.connect(_go)
+        dialog.destroyed.connect(lambda _o=None: setattr(self, "_find_dialog", None))
+        self._find_dialog = dialog
+        dialog.show()
+        query_edit.setFocus()
 
     def _open_document(self, document: Document, path: Path) -> None:
         self._document = document

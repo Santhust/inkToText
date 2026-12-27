@@ -6,6 +6,8 @@ When the LaTeX cannot be rendered, the raw LaTeX is drawn as text.
 """
 from __future__ import annotations
 
+import base64
+
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPixmap
 from PySide6.QtWidgets import QGraphicsPixmapItem
@@ -14,6 +16,16 @@ from inktotext.model.types import ImageBlock
 from inktotext.render.math import render_latex
 
 HIGHLIGHT_COLOR = QColor(0x1E90FF)
+
+
+def embedded_pixmap(b64_png: str) -> QPixmap | None:
+    """Decode a metadata["png_b64"] embedded image (e.g. pasted photo)."""
+    try:
+        raw = base64.b64decode(b64_png, validate=True)
+    except (ValueError, TypeError):
+        return None
+    pixmap = QPixmap()
+    return pixmap if pixmap.loadFromData(raw) else None
 
 
 def math_pixmap(latex: str, display: bool = False,
@@ -63,11 +75,15 @@ class ImageItem(QGraphicsPixmapItem):
         latex = str(self._block.metadata.get("latex", "") or "")
         display = bool(self._block.metadata.get("display", False))
         color = str(self._block.metadata.get("color", "#111111"))
-        key = (latex, display, color, self._block.width, self._block.height)
+        png_b64 = str(self._block.metadata.get("png_b64", "") or "")
+        key = (latex, display, color, self._block.width, self._block.height, png_b64)
         if key == self._latex_key:
             return
         self._latex_key = key
-        pixmap = math_pixmap(latex, display=display, color=color) if latex else None
+        if png_b64:
+            pixmap = embedded_pixmap(png_b64)
+        else:
+            pixmap = math_pixmap(latex, display=display, color=color) if latex else None
         if pixmap is not None:
             self._fallback_text = None
             if self._block.width > 0 and self._block.height > 0:

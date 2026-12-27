@@ -14,6 +14,23 @@ DEFAULT_TEXT_FONT_SIZE = 48.0  # scene units (~12pt at 150 DPI)
 DEFAULT_BASE_WIDTH = 4.8    # scene units at pressure ~0.5 (matches the
                             # default min/max width curve's midpoint)
 LEGACY_BASE_WIDTH = 4.0     # pre-v3 files always stored this unused default
+SCENE_UNITS_PER_INCH = 300.0
+# Page-size presets in scene units (300/inch): A4 and Letter at that scale.
+PAGE_SIZES = {
+    "A4": (2480.0, 3508.0),
+    "Letter": (2550.0, 3300.0),
+    "A5": (1748.0, 2480.0),
+    "16:9 slide": (4224.0, 2376.0),
+}
+PAGE_TEMPLATES = ("blank", "ruled", "grid", "dotted")
+
+
+def mm_to_scene(mm: float) -> float:
+    return float(mm) / 25.4 * SCENE_UNITS_PER_INCH
+
+
+def scene_to_mm(scene: float) -> float:
+    return float(scene) / SCENE_UNITS_PER_INCH * 25.4
 
 
 @dataclass(frozen=True)
@@ -192,6 +209,14 @@ class Page:
     strokes: list[Stroke] = field(default_factory=list)
     texts: list[TextBlock] = field(default_factory=list)
     images: list[ImageBlock] = field(default_factory=list)
+    template: str = "blank"          # blank | ruled | grid | dotted
+    background_b64: str = ""         # base64 PNG full-page background, "" = none
+
+    def __post_init__(self) -> None:
+        if self.template not in PAGE_TEMPLATES:
+            self.template = "blank"
+        if not isinstance(self.background_b64, str):
+            self.background_b64 = ""
 
     # --- mutation (called by undo commands, which own undo/redo) ---
     def add_stroke(self, stroke: Stroke) -> None:
@@ -245,6 +270,8 @@ class Page:
             "strokes": [s.to_dict() for s in self.strokes],
             "texts": [t.to_dict() for t in self.texts],
             "images": [i.to_dict() for i in self.images],
+            "template": self.template,
+            "background_b64": self.background_b64,
         }
 
     @classmethod
@@ -256,6 +283,8 @@ class Page:
                      for s in data.get("strokes", [])],
             texts=[TextBlock.from_dict(t) for t in data.get("texts", [])],
             images=[ImageBlock.from_dict(i) for i in data.get("images", [])],
+            template=str(data.get("template") or "blank"),
+            background_b64=str(data.get("background_b64") or ""),
         )
 
     def to_dict(self) -> dict:
@@ -288,7 +317,8 @@ class Document:
     def add_page(self) -> Page:
         """Insert a blank page after the current one and select it."""
         current = self.current_page
-        page = Page(width=current.width, height=current.height)
+        page = Page(width=current.width, height=current.height,
+                    template=current.template)
         self.pages.insert(self.current_index + 1, page)
         self.current_index += 1
         return page

@@ -7,6 +7,8 @@ from inktotext.io.page_io import (
     load_page, load_recovery, save_document, save_page, save_recovery,
 )
 from inktotext.model import Document, Page, Point, Stroke
+from inktotext.model.search import search_document
+from inktotext.model.types import TextBlock
 
 
 def sample_page() -> Page:
@@ -91,6 +93,39 @@ def test_recovery_round_trip_and_clear(tmp_path):
     assert load_recovery(rec)[1] is None  # Untitled has no source path
     clear_recovery(rec)
     assert load_recovery(rec) is None
+
+
+def test_template_and_background_round_trip(tmp_path):
+    page = Page(template="ruled", background_b64="aGVsbG8=",
+                width=2550, height=3300)
+    path = tmp_path / "bg.json"
+    save_page(page, path)
+    loaded = load_page(path)
+    assert loaded.template == "ruled"
+    assert loaded.background_b64 == "aGVsbG8="
+    assert (loaded.width, loaded.height) == (2550, 3300)
+    assert Page(template="bogus").template == "blank"  # validated
+
+
+def test_new_page_inherits_template_and_size():
+    doc = Document(pages=[Page(template="grid", width=1000, height=1400)])
+    new = doc.add_page()
+    assert (new.template, new.width, new.height) == ("grid", 1000, 1400)
+    assert new.background_b64 == ""  # backgrounds are per-page, not inherited
+
+
+def test_search_document_finds_typed_text_case_insensitively():
+    doc = Document(pages=[
+        Page(texts=[TextBlock(x=0, y=0, text="Hello World hello")]),
+        Page(texts=[TextBlock(x=0, y=0, text="nothing here"),
+                    TextBlock(x=0, y=0, text="say HELLO again")]),
+    ])
+    hits = search_document(doc, "hello")
+    assert [(h.page_index, h.kind) for h in hits] == [
+        (0, "text"), (0, "text"), (1, "text")]
+    assert "Hello" in hits[0].snippet
+    assert search_document(doc, "  ") == []
+    assert search_document(doc, "absent") == []
 
 
 def test_missing_fields_get_defaults(tmp_path):

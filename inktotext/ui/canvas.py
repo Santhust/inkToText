@@ -29,6 +29,7 @@ from inktotext.model.types import ImageBlock, Page, Point, Stroke, TextBlock
 from inktotext.ui.commands import AddImageCommand, AddStrokeCommand, AddTextCommand, RemoveImagesCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateImageCommand, UpdateStrokesCommand, UpdateTextCommand
 from inktotext.ui.cursor import make_eraser_cursor, make_pointer_cursor
 from inktotext.ui.image_item import ImageItem
+from inktotext.ui.page_background import add_page_background
 from inktotext.ui.input_filter import EMAFilter2D, OneEuroFilter2D, PassthroughFilter
 from inktotext.ui.stroke_item import StrokeItem
 from inktotext.ui.text_item import TextItem
@@ -530,6 +531,24 @@ class CanvasView(QGraphicsView):
         self._undo_stack.push(UpdateImageCommand(
             self._page, before, after, self._on_image_changed))
 
+    def insert_image_block(self, block: ImageBlock) -> None:
+        """Place an image block (e.g. pasted photo) as one undo step."""
+        self._commit_text_edit()
+        self._sel_cancel()
+        self._undo_stack.push(AddImageCommand(
+            self._page, block, self._on_image_added, self._on_image_removed))
+        self._apply_selection({block.id})
+
+    def reveal_element(self, element_id: str) -> bool:
+        """Select an element on the current page and centre it (search)."""
+        item = (self._items.get(element_id) or self._text_items.get(element_id)
+                or self._image_items.get(element_id))
+        if item is None:
+            return False
+        self._apply_selection({element_id})
+        self.centerOn(item.sceneBoundingRect().center())
+        return True
+
     @contextmanager
     def _without_selection_chrome(self):
         """Hide selection highlights/overlay for the duration of an export."""
@@ -572,28 +591,42 @@ class CanvasView(QGraphicsView):
         and undo stack are untouched (no cycling through set_page()).
         Single-page size comes from each page's own rect.
         """
-        scenes: list[tuple[QGraphicsScene, QRectF]] = []
-        for page in pages:
-            scene = QGraphicsScene()
-            rect = QRectF(0, 0, page.width, page.height)
-            bg = QGraphicsRectItem(rect)
-            bg.setBrush(QBrush(QColor("white")))
-            bg.setPen(QPen(Qt.PenStyle.NoPen))
-            bg.setZValue(-1)
-            scene.addItem(bg)
-            for stroke in page.strokes:
-                scene.addItem(StrokeItem(stroke, highlighted=False,
-                                         settings=self._settings))
-            for block in page.texts:
-                item = TextItem(block, page.width, highlighted=False)
-                item.setZValue(1)
-                scene.addItem(item)
-            for block in page.images:
-                item = ImageItem(block, highlighted=False)
-                item.setZValue(1)
-                scene.addItem(item)
-            scenes.append((scene, rect))
+        scenes = [(self._scene_for_page(page),
+                   QRectF(0, 0, page.width, page.height)) for page in pages]
         render_pdf_to_file(scenes, path)
+
+    def _scene_for_page(self, page: Page) -> QGraphicsScene:
+        """Throwaway scene rendering one model Page (background/template
+        included). Used by PDF export and page thumbnails."""
+        scene = QGraphicsScene()
+        add_page_background(scene, page, border=False)
+        for stroke in page.strokes:
+            scene.addItem(StrokeItem(stroke, highlighted=False,
+                                     settings=self._settings))
+        for block in page.texts:
+            item = TextItem(block, page.width, highlighted=False)
+            item.setZValue(1)
+            scene.addItem(item)
+        for block in page.images:
+            item = ImageItem(block, highlighted=False)
+            item.setZValue(1)
+            scene.addItem(item)
+        return scene
+
+    def render_thumbnail(self, page: Page, width: int = 248) -> "QPixmap":
+        """Small pixmap of a whole page, for the page sidebar."""
+        from PySide6.QtGui import QImage, QPainter, QPixmap
+        height = max(1, round(width * page.height / max(page.width, 1.0)))
+        image = QImage(width, height, QImage.Format.Format_ARGB32)
+        image.fill(QColor("white"))
+        painter = QPainter(image)
+        try:
+            self._scene_for_page(page).render(
+                painter, QRectF(0, 0, width, height),
+                QRectF(0, 0, page.width, page.height))
+        finally:
+            painter.end()
+        return QPixmap.fromImage(image)
 
     # ------------------------------------------------------- scene syncing
     def _page_rect(self) -> QRectF:
@@ -616,13 +649,7 @@ class CanvasView(QGraphicsView):
         self._items.clear()
         self._text_items.clear()
         self._image_items.clear()
-        rect = QGraphicsRectItem(self._page_rect())
-        rect.setBrush(QBrush(QColor("white")))
-        pen = QPen(QColor(0x333333))
-        pen.setCosmetic(True)
-        rect.setPen(pen)
-        rect.setZValue(-1)
-        self._scene.addItem(rect)
+        add_page_background(self._scene, self._page, border=True)
         for stroke in self._page.strokes:
             self._on_stroke_added(stroke)
         for block in self._page.texts:
