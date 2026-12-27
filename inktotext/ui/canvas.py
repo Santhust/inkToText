@@ -13,9 +13,9 @@ import os
 import time
 from enum import Enum
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QCursor, QMouseEvent, QPainter, QPainterPath, QPen, QPolygonF, QTabletEvent, QTransform, QUndoStack, QWheelEvent,
+    QBrush, QColor, QContextMenuEvent, QCursor, QMouseEvent, QPainter, QPainterPath, QPen, QPolygonF, QTabletEvent, QTransform, QUndoStack, QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QApplication, QGraphicsEllipseItem, QGraphicsLineItem, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsRectItem,
@@ -79,6 +79,7 @@ class CanvasView(QGraphicsView):
     selection_changed = Signal(int)  # selected element (stroke+text) count
     text_editing_changed = Signal(bool)  # True while a text box is being edited
     image_edit_requested = Signal(str)  # ImageBlock id, on double-click
+    context_menu_requested = Signal(QPoint, bool)  # global pos, hit an object
 
     def __init__(self, undo_stack: QUndoStack, parent=None,
                  settings: StrokeSettings | None = None) -> None:
@@ -2428,6 +2429,26 @@ class CanvasView(QGraphicsView):
             self._resumed_after_barrel = True
         else:
             self._continue(point, constrain=constrain)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802
+        # Right-click (or Menu key) in any tool: hit-test, select the
+        # object if needed, and let MainWindow show the menu with its
+        # shared actions. Suppress while busy or editing text (the text
+        # editor owns its own context menu), and never clear the
+        # selection for a click on empty canvas.
+        if time.monotonic() - self._last_tablet_at < 0.05:
+            return  # synthesized echo of a tablet (barrel-button) press
+        if (self._editing_item is not None or self._mode is not None
+                or self._panning or self._sel_drag is not None
+                or self._text_drag is not None):
+            event.ignore()
+            return
+        point = self._to_point(event.pos(), MOUSE_PRESSURE, int(event.timestamp()))
+        hit_id = self._object_at(point) if self._page_contains(point) else None
+        if hit_id is not None and hit_id not in self._selected:
+            self._apply_selection({hit_id})
+        self.context_menu_requested.emit(event.globalPos(), hit_id is not None)
+        event.accept()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if time.monotonic() - self._last_tablet_at < 0.05:

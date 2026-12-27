@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import fields
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap, QUndoStack
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import (
@@ -182,6 +182,9 @@ class MainWindow(QMainWindow):
         self._undo_action: QAction | None = None
         self._redo_action: QAction | None = None
         self._delete_action: QAction | None = None
+        self._select_all_action: QAction | None = None
+        self._zoom_fit_action: QAction | None = None
+        self._zoom_100_action: QAction | None = None
         self._text_size_spin: QSpinBox | None = None
         self._pen_size_spin: QDoubleSpinBox | None = None
         self._pen_size_slider: QSlider | None = None
@@ -191,6 +194,7 @@ class MainWindow(QMainWindow):
         self._build_ocr_status()
         self._canvas.selection_changed.connect(self._on_selection_changed)
         self._canvas.text_editing_changed.connect(self._on_text_editing_changed)
+        self._canvas.context_menu_requested.connect(self._show_context_menu)
         self._canvas.image_edit_requested.connect(self._edit_math_image)
         self._build_menus()
         self._update_page_ui()
@@ -349,8 +353,9 @@ class MainWindow(QMainWindow):
             "Paste Image from Clipboard", "", self._paste_image))
         edit_menu.addAction(self._action("Find Text…", "Ctrl+F", self._open_find))
         edit_menu.addAction(self._paste_action)
-        edit_menu.addAction(self._action(
-            "Select All", "Ctrl+A", self._canvas.select_all))
+        self._select_all_action = self._action(
+            "Select All", "Ctrl+A", self._canvas.select_all)
+        edit_menu.addAction(self._select_all_action)
         edit_menu.addSeparator()
         self._delete_action = self._action(
             "Delete selection", "Del", self._canvas.delete_selection)
@@ -390,9 +395,12 @@ class MainWindow(QMainWindow):
         if self._ocr_action is not None:
             edit_menu.addAction(self._ocr_action)
         edit_menu.addSeparator()
-        edit_menu.addAction(self._action("Zoom to fit", "Ctrl+0", self._canvas.fit_page))
-        edit_menu.addAction(self._action(
-            "Zoom to 100%", "Ctrl+1", self._canvas.zoom_to_100_percent))
+        self._zoom_fit_action = self._action(
+            "Zoom to fit", "Ctrl+0", self._canvas.fit_page)
+        edit_menu.addAction(self._zoom_fit_action)
+        self._zoom_100_action = self._action(
+            "Zoom to 100%", "Ctrl+1", self._canvas.zoom_to_100_percent)
+        edit_menu.addAction(self._zoom_100_action)
         edit_menu.addSeparator()
         edit_menu.addAction(self._action(
             "Preferences…", "Ctrl+,", self._open_preferences))
@@ -908,6 +916,50 @@ class MainWindow(QMainWindow):
                 and mime.hasText())
         if self._ocr_action is not None:
             self._ocr_action.setEnabled(has_ink and self._ocr_thread is None)
+
+    def _show_context_menu(self, global_pos: QPoint, on_object: bool) -> None:
+        """Right-click menu reusing the Edit-menu actions (their enabled
+        state is maintained by _on_selection_changed)."""
+        menu = QMenu(self)
+        if on_object:
+            for action in (self._cut_action, self._copy_action,
+                           self._delete_action, self._duplicate_action):
+                if action is not None:
+                    menu.addAction(action)
+            has_ink = bool(self._canvas.selected_strokes())
+            has_image = bool(self._canvas.selected_images())
+            ink_actions = ((self._ocr_action, self._recolor_action,
+                            self._resize_action, self._opacity_action,
+                            self._style_action) if has_ink else ())
+            image_actions = ((self._resize_image_action,
+                              self._rotate_image_action)
+                             if has_image else ())
+            if ink_actions or image_actions:
+                menu.addSeparator()
+                for action in (*ink_actions, *image_actions):
+                    if action is not None:
+                        menu.addAction(action)
+            # Alignment submenu when more than one object is selected.
+            if len(self._canvas._selected) > 1:
+                align_menu = menu.addMenu("Align")
+                for label, mode in (
+                    ("Align Left", "left"), ("Align Center", "center"),
+                    ("Align Right", "right"), ("Align Top", "top"),
+                    ("Align Middle", "middle"), ("Align Bottom", "bottom"),
+                ):
+                    align_menu.addAction(self._action(
+                        label, "", lambda _checked=False, m=mode: self._align(m)))
+        else:
+            for action in (self._paste_action, self._select_all_action):
+                if action is not None:
+                    menu.addAction(action)
+            menu.addAction(self._action(
+                "Paste Image from Clipboard", "", self._paste_image))
+            menu.addSeparator()
+            for action in (self._zoom_fit_action, self._zoom_100_action):
+                if action is not None:
+                    menu.addAction(action)
+        menu.exec(global_pos)
 
     def _convert_selection(self) -> None:
         if self._ocr_thread is not None:
