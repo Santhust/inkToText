@@ -18,7 +18,10 @@ from PySide6.QtWidgets import (
     QToolButton, QVBoxLayout, QWidget,
 )
 
-from inktotext.io.page_io import load_document, save_document
+from inktotext.io.page_io import (
+    CorruptDocumentError, backup_path, clear_recovery, load_document,
+    load_recovery, recovery_file, save_document, save_recovery,
+)
 from inktotext.model.geometry import points_bounds
 from inktotext.model.types import Document, ImageBlock, Page, TextBlock
 from inktotext.ocr import create_provider
@@ -124,6 +127,11 @@ class MainWindow(QMainWindow):
         self._settings = self._load_stroke_settings()
         self._document = Document()
         self._dirty = False
+        self._recovery_path = recovery_file()
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(1500)
+        self._autosave_timer.timeout.connect(self._autosave_now)
         self._canvas = CanvasView(self._undo_stack, self, self._settings)
         self._canvas.set_page(self._document.current_page)
         self._canvas.set_pen_color(self._settings.pen_color)
@@ -1038,7 +1046,7 @@ class MainWindow(QMainWindow):
         if not texts and not images:
             return
         if self._canvas.place_ocr_blocks(texts, images, label="Insert recognized text"):
-            self._dirty = True
+            self._mark_dirty()
             if self._ocr_insert_button is not None:
                 self._ocr_insert_button.setEnabled(False)
             self._ocr_insert_ctx = None
@@ -1099,7 +1107,7 @@ class MainWindow(QMainWindow):
         if pixmap is not None and before.width > 0 and pixmap.width() > 0:
             after.height = pixmap.height() * (before.width / pixmap.width())
         self._canvas.update_image_block(before, after)
-        self._dirty = True
+        self._mark_dirty()
 
     def _apply_pending_ocr(self, blocks: list[OCRBlock]) -> list[str]:
         """Finish-time side effects: auto-copy, then replace-in-place.
@@ -1131,7 +1139,7 @@ class MainWindow(QMainWindow):
                         texts, images, remove_stroke_ids=ids,
                         label="Replace handwriting with text")
                     if placed:
-                        self._dirty = True
+                        self._mark_dirty()
                         self._ocr_insert_ctx = None
                         if self._ocr_insert_button is not None:
                             self._ocr_insert_button.setEnabled(False)
@@ -1178,6 +1186,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Copied recognized text", 3000)
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        self._autosave_timer.stop()
+        self._autosave_now()  # flush pending recovery snapshot before exit
         if self._ocr_thread is not None:
             self._ocr_thread.quit()
             self._ocr_thread.wait(int(self._ocr_settings.timeout_s * 1000) + 5000)
@@ -1315,7 +1325,7 @@ class MainWindow(QMainWindow):
 
     def _new_page(self) -> None:
         self._document.add_page()
-        self._dirty = True
+        self._mark_dirty()
         self._canvas.set_page(self._document.current_page)
         self._undo_stack.clear()
         self._update_page_ui()
@@ -1336,7 +1346,7 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         doc.delete_current_page()
-        self._dirty = True
+        self._mark_dirty()
         self._canvas.set_page(doc.current_page)
         self._undo_stack.clear()
         self._update_page_ui()
@@ -1344,10 +1354,28 @@ class MainWindow(QMainWindow):
         self._canvas.fit_page()
 
     # ---------------------------------------------------------------- files
+    def _mark_dirty(self) -> None:
+        self._dirty = True
+        self._autosave_timer.start()  # debounce: restart on every change
+
+    def _autosave_now(self) -> None:
+        if not self._dirty:
+            return
+        untitled = self._current_path is None \
+            or self._current_path.name == "Untitled"
+        if untitled and not sum(p.element_count()
+                                 for p in self._document.pages):
+            return  # blank new document: nothing worth recovering
+        try:
+            save_recovery(self._document, self._current_path,
+                          self._recovery_path)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Autosave failed: {exc}", 5000)
+
     def _on_stack_changed(self, _index: int) -> None:
         try:
             if not self._undo_stack.isClean():
-                self._dirty = True
+                self._mark_dirty()
         except RuntimeError:  # stack C++ object gone during interpreter teardown
             return
         self._refresh_title()
@@ -1372,6 +1400,10 @@ class MainWindow(QMainWindow):
         self._current_path = path
         self._dirty = False
         self._undo_stack.setClean()
+        try:
+            clear_recovery(self._recovery_path)
+        except OSError:
+            pass
         self._update_page_ui()
         self._refresh_title()
         self._canvas.fit_page()
@@ -1432,6 +1464,36 @@ class MainWindow(QMainWindow):
         dropped from Recents and reported in the status bar; no
         fall-through to older entries.
         """
+        # Unsaved-work recovery takes priority over reopening the last file.
+        try:
+            recovery = load_recovery(self._recovery_path)
+        except (OSError, CorruptDocumentError):
+            recovery = None
+            try:
+                clear_recovery(self._recovery_path)
+            except OSError:
+                pass
+        if recovery is not None:
+            doc, source, saved_at = recovery
+            when = f" from {saved_at[:19].replace('T', ' ')}" if saved_at else ""
+            where = f" for {Path(source).name}" if source else ""
+            answer = QMessageBox.question(
+                self, "Recover unsaved work",
+                f"An autosaved recovery copy{where}{when} exists. "
+                "Recover it? (No discards it and opens your last file.)",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes)
+            if answer == QMessageBox.StandardButton.Yes:
+                self._open_document(doc, Path(source) if source
+                                     else Path("Untitled"))
+                self._mark_dirty()  # differs from the saved file until Ctrl+S
+                self.statusBar().showMessage(
+                    "Recovered unsaved work — press Ctrl+S to save", 8000)
+                return
+            try:
+                clear_recovery(self._recovery_path)
+            except OSError:
+                pass
         if not self._settings.restore_last_file_on_startup:
             return
         if not self._recent_files:
@@ -1439,6 +1501,22 @@ class MainWindow(QMainWindow):
         path_str = self._recent_files[0]
         try:
             document = load_document(path_str)
+        except CorruptDocumentError:
+            bak = backup_path(path_str)
+            try:
+                document = load_document(bak)
+            except (OSError, ValueError):
+                self._remove_recent(path_str)
+                self.statusBar().showMessage(
+                    f"Last opened file is corrupt and has no usable backup: "
+                    f"{path_str} — started with a new page", 8000)
+                return
+            self._open_document(document, Path(path_str))
+            self._mark_dirty()
+            self.statusBar().showMessage(
+                "Last opened file was corrupt; recovered the backup — "
+                "press Ctrl+S to save", 8000)
+            return
         except (OSError, ValueError):
             self._remove_recent(path_str)
             self.statusBar().showMessage(
@@ -1452,6 +1530,36 @@ class MainWindow(QMainWindow):
             return
         try:
             document = load_document(path_str)
+        except CorruptDocumentError as exc:
+            bak = backup_path(path_str)
+            restored = False
+            if bak.exists():
+                answer = QMessageBox.question(
+                    self, "Open failed",
+                    f"{exc}\n\nRestore the backup {bak.name}? It holds the "
+                    "previous saved version of this file.",
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes)
+                if answer == QMessageBox.StandardButton.Yes:
+                    try:
+                        document = load_document(bak)
+                    except (OSError, ValueError) as bak_exc:
+                        QMessageBox.warning(
+                            self, "Restore failed", str(bak_exc))
+                    else:
+                        path = Path(path_str)
+                        self._open_document(document, path)
+                        self._mark_dirty()
+                        self._add_recent(path)
+                        self.statusBar().showMessage(
+                            "Recovered the backup — press Ctrl+S to save",
+                            8000)
+                        restored = True
+            if not restored:
+                QMessageBox.warning(self, "Open failed", str(exc))
+                self._remove_recent(path_str)
+            return
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Open failed", str(exc))
             self._remove_recent(path_str)
@@ -1482,6 +1590,10 @@ class MainWindow(QMainWindow):
         self._current_path = path
         self._dirty = False
         self._undo_stack.setClean()
+        try:
+            clear_recovery(self._recovery_path)
+        except OSError:
+            pass
         self._refresh_title()
         self._add_recent(path)
 
