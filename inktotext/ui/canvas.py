@@ -15,10 +15,10 @@ from enum import Enum
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QCursor, QMouseEvent, QPainter, QPen, QPolygonF, QTabletEvent, QTransform, QUndoStack, QWheelEvent,
+    QBrush, QColor, QCursor, QMouseEvent, QPainter, QPainterPath, QPen, QPolygonF, QTabletEvent, QTransform, QUndoStack, QWheelEvent,
 )
 from PySide6.QtWidgets import (
-    QApplication, QGraphicsEllipseItem, QGraphicsLineItem, QGraphicsPolygonItem, QGraphicsRectItem,
+    QApplication, QGraphicsEllipseItem, QGraphicsLineItem, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsRectItem,
     QGraphicsScene, QGraphicsView,
 )
 
@@ -64,10 +64,12 @@ class Tool(Enum):
     RECT = "rect"
     ELLIPSE = "ellipse"
     LINE = "line"
+    ARROW = "arrow"
+    AXES = "axes"
 
 
 SELECT_TOOLS = frozenset({Tool.LASSO, Tool.RECT_SELECT, Tool.ELLIPSE_SELECT})
-SHAPE_TOOLS = frozenset({Tool.RECT, Tool.ELLIPSE, Tool.LINE})
+SHAPE_TOOLS = frozenset({Tool.RECT, Tool.ELLIPSE, Tool.LINE, Tool.ARROW, Tool.AXES})
 
 
 class CanvasView(QGraphicsView):
@@ -1948,6 +1950,8 @@ class CanvasView(QGraphicsView):
                 self._shape_item = QGraphicsRectItem()
             elif mode is Tool.ELLIPSE:
                 self._shape_item = QGraphicsEllipseItem()
+            elif mode in (Tool.ARROW, Tool.AXES):
+                self._shape_item = QGraphicsPathItem()  # true preview via shape_points
             else:
                 self._shape_item = QGraphicsLineItem()
             self._shape_item.setPen(QPen(pen_color, self._pen_size))
@@ -2072,13 +2076,15 @@ class CanvasView(QGraphicsView):
             anchor, current, mode = self._shape_anchor, self._shape_current, self._mode
             self._shape_anchor = self._shape_current = None
             if anchor is not None and current is not None:
-                points = shape_points(mode.value, anchor, current)
+                points = shape_points(mode.value, anchor, current, self._pen_size)
                 if points:
                     stroke = Stroke(points=points, color=self._pen_color,
                                      base_width=self._pen_size)
                     labels = {Tool.RECT: "Add rectangle",
                               Tool.ELLIPSE: "Add ellipse",
-                              Tool.LINE: "Add line"}
+                              Tool.LINE: "Add line",
+                              Tool.ARROW: "Add arrow",
+                              Tool.AXES: "Add axes"}
                     self._undo_stack.push(AddStrokeCommand(
                         self._page, stroke, self._on_stroke_added,
                         self._on_stroke_removed, labels[mode]))
@@ -2147,6 +2153,16 @@ class CanvasView(QGraphicsView):
         # grows as the pointer moves (any direction, via normalized()).
         anchor = self._shape_anchor if self._mode in SHAPE_TOOLS else self._select_anchor
         if self._shape_item is None or anchor is None:
+            return
+        if isinstance(self._shape_item, QGraphicsPathItem):
+            pts = shape_points(self._mode.value, anchor, point, self._pen_size) \
+                if self._mode in SHAPE_TOOLS else []
+            path = QPainterPath()
+            if pts:
+                path.moveTo(pts[0].x, pts[0].y)
+                for p in pts[1:]:
+                    path.lineTo(p.x, p.y)
+            self._shape_item.setPath(path)
             return
         if isinstance(self._shape_item, QGraphicsLineItem):
             self._shape_item.setLine(anchor.x, anchor.y, point.x, point.y)

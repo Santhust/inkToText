@@ -53,6 +53,68 @@ def test_line_points():
     assert shape_points("bogus", Point(0, 0), Point(9, 9)) == []
 
 
+def _has_point(pts, x, y):
+    return any(abs(p.x - x) < 1e-9 and abs(p.y - y) < 1e-9 for p in pts)
+
+
+def test_arrow_points_shaft_and_head():
+    # Width 7.5 on a 1000-unit shaft: head = 8 * 7.5 = 60 (cap 350 unused).
+    pts = shape_points("arrow", Point(0, 0), Point(1000, 0), stroke_width=7.5)
+    coords = {(p.x, p.y) for p in pts}
+    assert (0.0, 0.0) in coords and (1000.0, 0.0) in coords  # tail & tip
+    head = 60.0
+    barb_y = head * math.sin(math.radians(28))
+    barb_x = 1000.0 - head * math.cos(math.radians(28))
+    for sign in (1, -1):
+        assert _has_point(pts, barb_x, sign * barb_y)
+    assert abs(points_bounds(pts)[1] + barb_y) < 1e-9  # symmetric splay
+    assert shape_points("arrow", Point(3, 4), Point(3, 4)) == []
+    # Reversed drag: head lands at the new endpoint.
+    rev = shape_points("arrow", Point(100, 0), Point(0, 0))
+    assert (0.0, 0.0) in {(p.x, p.y) for p in rev}
+
+
+def test_arrow_head_width_driven_with_floor_and_cap():
+    s28, c28 = math.sin(math.radians(28)), math.cos(math.radians(28))
+    # Same width, very different lengths -> identical head (60 at width 7.5).
+    for tip_x in (500, 2000):
+        pts = shape_points("arrow", Point(0, 0), Point(tip_x, 0), stroke_width=7.5)
+        assert _has_point(pts, tip_x - 60 * c28, 60 * s28), tip_x
+    # Floor: thin pen still gets an 18-unit head.
+    pts = shape_points("arrow", Point(0, 0), Point(1000, 0), stroke_width=0.5)
+    assert _has_point(pts, 1000 - 18 * c28, 18 * s28)
+    # Cap: thick pen on a short shaft is limited to 35% of the shaft.
+    pts = shape_points("arrow", Point(0, 0), Point(100, 0), stroke_width=20.0)
+    assert _has_point(pts, 100 - 35 * c28, 35 * s28)
+
+
+def test_axes_points_origin_tips_and_heads():
+    pts = shape_points("axes", Point(100, 100), Point(300, 250))
+    coords = {(p.x, p.y) for p in pts}
+    assert {(100.0, 100.0), (300.0, 100.0), (100.0, 250.0)} <= coords  # origin, x-tip, y-tip
+    assert all(p.pressure == 0.5 for p in pts)
+    # Barb ends sit behind each tip, splayed off the axis.
+    xtip_barbs = [p for p in pts if p.x > 200 and abs(p.y - 100) > 1]
+    assert xtip_barbs and all(p.x < 300 for p in xtip_barbs)
+    # Same pen width -> equal x/y heads (60 at width 7.5), uncapped here.
+    s28, c28 = math.sin(math.radians(28)), math.cos(math.radians(28))
+    eq = shape_points("axes", Point(100, 100), Point(500, 400), stroke_width=7.5)
+    assert _has_point(eq, 500 - 60 * c28, 100 + 60 * s28)  # x barb
+    assert _has_point(eq, 100 + 60 * s28, 400 - 60 * c28)  # y barb
+    assert shape_points("axes", Point(0, 0), Point(100, 0)) == []
+    assert shape_points("axes", Point(0, 0), Point(0, 100)) == []
+    # Drag up-left: origin still first, tips at (100, 250) / (300, 100).
+    up = {(p.x, p.y) for p in shape_points("axes", Point(300, 250), Point(100, 100))}
+    assert {(300.0, 250.0), (100.0, 250.0), (300.0, 100.0)} <= up
+
+
+def test_constrain_arrow_snaps_and_axes_equalize():
+    p = constrain_shape_point("arrow", Point(0, 0), Point(100, 60))
+    assert abs(p.x - p.y) < 1e-9, "arrow snaps to 45° like line"
+    p = constrain_shape_point("axes", Point(100, 100), Point(160, 130))
+    assert (p.x, p.y) == (160.0, 160.0), "axes equalize like square"
+
+
 def test_constrain_square_and_circle():
     for kind in ("rect", "ellipse"):
         p = constrain_shape_point(kind, Point(100, 100), Point(160, 130))
@@ -120,11 +182,26 @@ _SCRIPT = textwrap.dedent(
     assert len(page.strokes) == 3, "line committed"
     assert [(p.x, p.y) for p in page.strokes[-1].points] == [(0.0, 500.0), (300.0, 500.0)]
 
+    # --- Arrow and X-Y axes
+    draw(v, Tool.ARROW, (0, 600), (300, 600))
+    assert len(page.strokes) == 4, "arrow committed"
+    assert (300.0, 600.0) in {(p.x, p.y) for p in page.strokes[-1].points}, "arrow tip"
+    ab = points_bounds(page.strokes[-1].points)
+    assert 570 < ab[1] < 573 and 627 < ab[3] < 630, f"width-7.5 head ~60 units: {ab}"
+    draw(v, Tool.AXES, (100, 800), (400, 1100))
+    assert len(page.strokes) == 5, "axes committed"
+    coords = {(p.x, p.y) for p in page.strokes[-1].points}
+    assert {(100.0, 800.0), (400.0, 800.0), (100.0, 1100.0)} <= coords, "origin + tips"
+    stack.undo(); assert len(page.strokes) == 4, "undo removes axes"
+    stack.redo(); assert len(page.strokes) == 5, "redo restores axes"
+
     # --- Degenerate clicks add nothing
     n = len(page.strokes)
     draw(v, Tool.RECT, (50, 50), (50, 50))
     draw(v, Tool.LINE, (50, 50), (50, 50))
     draw(v, Tool.ELLIPSE, (50, 50), (50, 50))
+    draw(v, Tool.ARROW, (50, 50), (50, 50))
+    draw(v, Tool.AXES, (50, 50), (150, 50))
     assert len(page.strokes) == n, "no degenerate shapes"
 
     # --- Shift-drag constrains to a square

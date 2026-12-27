@@ -242,30 +242,121 @@ def line_stroke_points(a: Point, b: Point) -> list[Point]:
     return [_shape_pt(a.x, a.y), _shape_pt(b.x, b.y)]
 
 
-def shape_points(kind: str, a: Point, b: Point) -> list[Point]:
+_ARROW_HALF_ANGLE = math.radians(28.0)
+_ARROW_WIDTH_FACTOR = 8.0    # head length per unit of stroke width
+_ARROW_MIN_HEAD = 18.0       # legibility floor (~1.5 mm at 300/inch)
+_ARROW_MAX_FRACTION = 0.35   # head never exceeds this share of the shaft
+# Matches StrokeSettings.pen_size default; canvas passes the live pen size.
+ARROW_DEFAULT_STROKE_WIDTH = 4.8
+
+
+def _head_length(length: float, stroke_width: float) -> float:
+    """Arrowhead length for a shaft/axis of *length* drawn at
+    *stroke_width*: width-driven (consistent across lengths in one
+    diagram), floored for legibility, capped at 35% of the shaft so a
+    short drag isn't all head."""
+    desired = max(_ARROW_WIDTH_FACTOR * stroke_width, _ARROW_MIN_HEAD)
+    return min(desired, _ARROW_MAX_FRACTION * length)
+
+
+def _arrow_barbs(tip: Point, ux: float, uy: float,
+                 head_len: float) -> tuple[Point, Point]:
+    """The two barb endpoints of an arrowhead at *tip* pointing along
+    unit (*ux*, *uy*): each *head_len* back from the tip, splayed
+    ±28° from the shaft direction."""
+    base = math.atan2(uy, ux) + math.pi
+    return tuple(
+        _shape_pt(tip.x + head_len * math.cos(base + s * _ARROW_HALF_ANGLE),
+                  tip.y + head_len * math.sin(base + s * _ARROW_HALF_ANGLE))
+        for s in (1.0, -1.0)
+    )  # type: ignore[return-value]
+
+
+def _planted(vertices: list[Point]) -> list[Point]:
+    """Stroke points through *vertices*, planting points ~2 units either
+    side of every sharp corner so render-time midpoint smoothing keeps
+    it sharp (same trick as rect_stroke_points). 180° reversals (a barb
+    endpoint where the path doubles back) are left unplanted."""
+    points: list[Point] = []
+    for i, v in enumerate(vertices):
+        if i == 0 or i == len(vertices) - 1:
+            points.append(_shape_pt(v.x, v.y))
+            continue
+        prev, nxt = vertices[i - 1], vertices[i + 1]
+        ux1, uy1 = _unit_towards(v, prev)
+        ux2, uy2 = _unit_towards(v, nxt)
+        if ux1 * ux2 + uy1 * uy2 < -0.99:  # reversal: just the vertex
+            points.append(_shape_pt(v.x, v.y))
+            continue
+        d1 = min(2.0, math.hypot(prev.x - v.x, prev.y - v.y) / 4.0)
+        d2 = min(2.0, math.hypot(nxt.x - v.x, nxt.y - v.y) / 4.0)
+        points.append(_shape_pt(v.x + ux1 * d1, v.y + uy1 * d1))
+        points.append(_shape_pt(v.x, v.y))
+        points.append(_shape_pt(v.x + ux2 * d2, v.y + uy2 * d2))
+    return points
+
+
+def arrow_stroke_points(a: Point, b: Point,
+                        stroke_width: float = ARROW_DEFAULT_STROKE_WIDTH) -> list[Point]:
+    """Arrow *a*->*b*: shaft with a two-barb head at *b*, as one stroke
+    (tip revisited between barbs, so the head draws tip->barb->tip->barb).
+    Head size follows *stroke_width* (see _head_length).
+    [] for a zero-length click."""
+    if a.x == b.x and a.y == b.y:
+        return []
+    length = math.hypot(b.x - a.x, b.y - a.y)
+    ux, uy = _unit_towards(a, b)
+    barb1, barb2 = _arrow_barbs(b, ux, uy, _head_length(length, stroke_width))
+    return _planted([a, b, barb1, b, barb2])
+
+
+def axes_stroke_points(a: Point, b: Point,
+                       stroke_width: float = ARROW_DEFAULT_STROKE_WIDTH) -> list[Point]:
+    """X-Y axes with origin at *a*: x-axis from *a* to (b.x, a.y) and
+    y-axis from *a* to (a.x, b.y), each tipped with an arrowhead pointing
+    in the drag direction, as one stroke (the x-axis is retraced to bring
+    the pen back to the origin). [] unless the drag moves in both axes."""
+    dx, dy = b.x - a.x, b.y - a.y
+    if dx == 0 or dy == 0:
+        return []
+    sx = 1.0 if dx > 0 else -1.0
+    sy = 1.0 if dy > 0 else -1.0
+    xtip, ytip = Point(b.x, a.y), Point(a.x, b.y)
+    xb1, xb2 = _arrow_barbs(xtip, sx, 0.0, _head_length(abs(dx), stroke_width))
+    yb1, yb2 = _arrow_barbs(ytip, 0.0, sy, _head_length(abs(dy), stroke_width))
+    return _planted([a, xtip, xb1, xtip, xb2, xtip, a, ytip, yb1, ytip, yb2])
+
+
+def shape_points(kind: str, a: Point, b: Point,
+                 stroke_width: float = ARROW_DEFAULT_STROKE_WIDTH) -> list[Point]:
     """Stroke points for a dragged shape: kind is Tool value
-    ("rect" | "ellipse" | "line"). [] for unknown kind / degenerate drag."""
+    ("rect" | "ellipse" | "line" | "arrow" | "axes"). *stroke_width*
+    sizes arrow/axes heads only. [] for unknown kind / degenerate drag."""
     if kind == "rect":
         return rect_stroke_points(a, b)
     if kind == "ellipse":
         return ellipse_stroke_points(a, b)
     if kind == "line":
         return line_stroke_points(a, b)
+    if kind == "arrow":
+        return arrow_stroke_points(a, b, stroke_width)
+    if kind == "axes":
+        return axes_stroke_points(a, b, stroke_width)
     return []
 
 
 def constrain_shape_point(kind: str, anchor: Point, point: Point) -> Point:
     """Shift-drag constraint from *anchor* to *point*: square/circle for
-    rect/ellipse (side = larger axis, drag signs preserved), 45-degree
-    angle snap for line (length preserved)."""
+    rect/ellipse and equal-length axes (side = larger axis, drag signs
+    preserved), 45-degree angle snap for line/arrow (length preserved)."""
     dx, dy = point.x - anchor.x, point.y - anchor.y
-    if kind in ("rect", "ellipse"):
+    if kind in ("rect", "ellipse", "axes"):
         side = max(abs(dx), abs(dy))
         sx = 1.0 if dx >= 0 else -1.0
         sy = 1.0 if dy >= 0 else -1.0
         return Point(anchor.x + sx * side, anchor.y + sy * side,
                      point.pressure, point.timestamp)
-    if kind == "line":
+    if kind in ("line", "arrow"):
         length = math.hypot(dx, dy)
         if length == 0:
             return point
