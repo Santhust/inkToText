@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from inktotext.io.pdf_export import export_pdf as render_pdf_to_file
 from inktotext.io.png_export import export_png as render_png_to_file
-from inktotext.model.geometry import constrain_shape_point, ellipse_polygon, point_in_polygon, point_in_rect_expanded, points_bounds, rect_polygon, rotate_points, shape_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
+from inktotext.model.geometry import StrokeSpatialIndex, constrain_shape_point, ellipse_polygon, point_in_polygon, point_in_rect_expanded, points_bounds, rect_polygon, rotate_points, shape_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
 from inktotext.model.types import ImageBlock, Page, Point, Stroke, TextBlock
 from inktotext.ui.commands import AddImageCommand, AddStrokeCommand, AddTextCommand, RemoveImagesCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateImageCommand, UpdateStrokesCommand, UpdateTextCommand
 from inktotext.ui.cursor import make_eraser_cursor, make_pointer_cursor
@@ -81,6 +81,8 @@ class CanvasView(QGraphicsView):
         self._settings = settings or StrokeSettings()
         self._input_filter = self._make_input_filter()
         self._page = Page()
+        self._stroke_index: StrokeSpatialIndex | None = None
+        self._stroke_index_key: tuple | None = None
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self.setBackgroundBrush(QBrush(QColor(0x5A5A5A)))
@@ -408,6 +410,8 @@ class CanvasView(QGraphicsView):
             self.selection_changed.emit(0)
         self._cancel_in_progress()
         self._page = page
+        self._stroke_index = None
+        self._stroke_index_key = None
         self._rebuild_scene()
 
     def fit_page(self) -> None:
@@ -2062,10 +2066,26 @@ class CanvasView(QGraphicsView):
         self._mode = self._input_source = None
         self._panning = False
 
+    def _spatial_index(self) -> StrokeSpatialIndex:
+        """Grid index over the page's strokes, rebuilt when the page's
+        stroke set or any stroke's points object/length changes (covers
+        add/remove, undo snapshot restores, move/rotate rebinding, and
+        live-stroke growth). Key computation is O(strokes), not O(points)."""
+        key = (id(self._page), tuple(
+            (s.id, id(s.points), len(s.points)) for s in self._page.strokes))
+        if self._stroke_index is None or key != self._stroke_index_key:
+            self._stroke_index = StrokeSpatialIndex(self._page.strokes)
+            self._stroke_index_key = key
+        return self._stroke_index
+
     def _finish_selection(self, polygon: list[Point]) -> None:
         """Apply a marquee polygon (lasso / rect / ellipse) as the selection:
         strokes by the >50%-points rule, texts/images by centre inside."""
-        selected = {s.id for s in strokes_inside_polygon(self._page, polygon)}
+        pb = points_bounds(polygon)
+        candidates = (self._spatial_index().candidates_in_rect(*pb)
+                      if pb is not None else [])
+        selected = {s.id for s in strokes_inside_polygon(
+            self._page, polygon, strokes=candidates)}
         for block in self._page.texts:
             item = self._text_items.get(block.id)
             if item is None:
@@ -2118,7 +2138,7 @@ class CanvasView(QGraphicsView):
     def _erase_at(self, point: Point) -> None:
         assert self._erasing is not None
         radius = min(200.0, max(2.0, ERASER_RADIUS_PX / max(self._scale(), 1e-6)))
-        for stroke in list(self._page.strokes):
+        for stroke in self._spatial_index().candidates_at(point.x, point.y, radius):
             if stroke.id in self._erasing:
                 continue
             if stroke_hit_by_eraser(stroke, point, radius):

@@ -2,8 +2,10 @@ import pytest
 
 from inktotext.model import Page, Point, Stroke
 from inktotext.model.geometry import (
+    StrokeSpatialIndex,
     ellipse_polygon,
     point_in_polygon,
+    points_bounds,
     rect_polygon,
     strokes_inside_polygon,
 )
@@ -70,6 +72,25 @@ def test_ellipse_polygon_points_lie_on_curve():
     assert not point_in_polygon(Point(5, 5), poly)  # inside bbox corner, outside ellipse
     # drag direction does not matter
     assert ellipse_polygon(Point(200, 100), Point(0, 0)) == poly
+
+
+def test_spatial_index_candidates_match_full_scan():
+    page = Page(strokes=[
+        Stroke(points=[Point(10, 10), Point(20, 20)]),        # in square
+        Stroke(points=[Point(500, 500), Point(600, 600)]),    # far away
+        Stroke(points=[Point(50, 50), Point(900, 900)]),      # spans many cells
+        Stroke(points=[]),                                    # empty
+    ])
+    index = StrokeSpatialIndex(page.strokes, cell_size=64.0)
+    near = {s.id for s in index.candidates_at(15, 15, 10)}
+    assert page.strokes[0].id in near
+    assert page.strokes[1].id not in near   # far stroke pruned
+    assert page.strokes[2].id in near       # large stroke always checked
+    # lasso over index candidates gives the full-scan result
+    via_index = {s.id for s in strokes_inside_polygon(
+        page, SQUARE,
+        strokes=index.candidates_in_rect(*points_bounds(SQUARE)))}
+    assert via_index == {s.id for s in strokes_inside_polygon(page, SQUARE)}
 
 
 def test_ellipse_polygon_degenerate_is_empty():

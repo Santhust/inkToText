@@ -18,24 +18,37 @@ def _on_segment(p: Point, a: Point, b: Point, eps: float = 1e-9) -> bool:
     )
 
 
-def point_in_polygon(p: Point, polygon: list[Point]) -> bool:
-    """Ray-casting test; points on an edge count as inside."""
-    n = len(polygon)
+def _pip_xy(px: float, py: float, xs: list[float], ys: list[float]) -> bool:
+    """Ray-casting + on-edge test over pre-extracted polygon coordinates.
+    Single pass: on-segment and ray-straddle checks share each edge."""
+    n = len(xs)
     if n == 0:
         return False
     if n == 1:
-        return p == polygon[0]
-    for i in range(n):
-        if _on_segment(p, polygon[i], polygon[(i + 1) % n]):
-            return True
+        return px == xs[0] and py == ys[0]
     inside = False
+    ax, ay = xs[-1], ys[-1]
     for i in range(n):
-        a, b = polygon[i], polygon[(i + 1) % n]
-        if (a.y > p.y) != (b.y > p.y):  # edge straddles the horizontal ray
-            x_cross = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
-            if x_cross > p.x:
+        bx, by = xs[i], ys[i]
+        cross = (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+        if abs(cross) <= 1e-9 and (
+            min(ax, bx) - 1e-9 <= px <= max(ax, bx) + 1e-9
+            and min(ay, by) - 1e-9 <= py <= max(ay, by) + 1e-9
+        ):
+            return True
+        if (ay > py) != (by > py):  # edge straddles the horizontal ray
+            x_cross = ax + (py - ay) * (bx - ax) / (by - ay)
+            if x_cross > px:
                 inside = not inside
+        ax, ay = bx, by
     return inside
+
+
+def point_in_polygon(p: Point, polygon: list[Point]) -> bool:
+    """Ray-casting test; points on an edge count as inside."""
+    if len(polygon) == 1:
+        return p == polygon[0]
+    return _pip_xy(p.x, p.y, [q.x for q in polygon], [q.y for q in polygon])
 
 
 def point_segment_distance(p: Point, a: Point, b: Point) -> float:
@@ -49,16 +62,37 @@ def point_segment_distance(p: Point, a: Point, b: Point) -> float:
 
 
 def stroke_hit_by_eraser(stroke: Stroke, point: Point, radius: float) -> bool:
-    """Used to decide whether the eraser brush touches any part of a stroke."""
+    """Used to decide whether the eraser brush touches any part of a stroke.
+    Squared distances throughout (no sqrt per segment); whole-stroke and
+    per-segment bounding-box rejection keeps far strokes/segments cheap."""
     pts = stroke.points
     if not pts:
         return False
+    px, py = point.x, point.y
+    r2 = radius * radius
     if len(pts) == 1:
-        return ((pts[0].x - point.x) ** 2 + (pts[0].y - point.y) ** 2) ** 0.5 <= radius
-    return any(
-        point_segment_distance(point, pts[i], pts[i + 1]) <= radius
-        for i in range(len(pts) - 1)
-    )
+        return (pts[0].x - px) ** 2 + (pts[0].y - py) ** 2 <= r2
+    b = points_bounds(pts)
+    if b is not None and (px < b[0] - radius or px > b[2] + radius
+                          or py < b[1] - radius or py > b[3] + radius):
+        return False
+    for i in range(len(pts) - 1):
+        a, bb = pts[i], pts[i + 1]
+        if (px < min(a.x, bb.x) - radius or px > max(a.x, bb.x) + radius
+                or py < min(a.y, bb.y) - radius
+                or py > max(a.y, bb.y) + radius):
+            continue
+        dx, dy = bb.x - a.x, bb.y - a.y
+        length_sq = dx * dx + dy * dy
+        if length_sq == 0:
+            dist2 = (px - a.x) ** 2 + (py - a.y) ** 2
+        else:
+            t = ((px - a.x) * dx + (py - a.y) * dy) / length_sq
+            t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+            dist2 = (px - (a.x + t * dx)) ** 2 + (py - (a.y + t * dy)) ** 2
+        if dist2 <= r2:
+            return True
+    return False
 
 
 def point_in_rect_expanded(point: Point, cx: float, cy: float,
@@ -71,11 +105,22 @@ def point_in_rect_expanded(point: Point, cx: float, cy: float,
 
 
 def points_bounds(points: list[Point]) -> tuple[float, float, float, float] | None:
-    """(min_x, min_y, max_x, max_y) of points, or None when empty."""
+    """(min_x, min_y, max_x, max_y) of points, or None when empty.
+    One pass (was four generator sweeps)."""
     if not points:
         return None
-    return (min(p.x for p in points), min(p.y for p in points),
-            max(p.x for p in points), max(p.y for p in points))
+    min_x = max_x = points[0].x
+    min_y = max_y = points[0].y
+    for p in points:
+        if p.x < min_x:
+            min_x = p.x
+        elif p.x > max_x:
+            max_x = p.x
+        if p.y < min_y:
+            min_y = p.y
+        elif p.y > max_y:
+            max_y = p.y
+    return (min_x, min_y, max_x, max_y)
 
 
 def translate_points(points: list[Point], dx: float, dy: float) -> list[Point]:
@@ -232,16 +277,109 @@ def constrain_shape_point(kind: str, anchor: Point, point: Point) -> Point:
 
 
 def strokes_inside_polygon(
-    page: Page, polygon: list[Point], min_fraction: float = 0.5
+    page: Page, polygon: list[Point], min_fraction: float = 0.5,
+    strokes: list[Stroke] | None = None,
 ) -> list[Stroke]:
-    """Lasso rule: selected when *more than* min_fraction of points are inside."""
+    """Lasso rule: selected when *more than* min_fraction of points are inside.
+
+    Strokes whose bounds miss the polygon bounds, and points outside the
+    polygon bounds, never reach the edge test; a stroke is decided as soon
+    as its verdict is forced (enough points in, or too many out to recover).
+    ``strokes`` overrides the candidate set (e.g. spatial-index hits)."""
     if len(polygon) < 3:
         return []
+    xs = [q.x for q in polygon]
+    ys = [q.y for q in polygon]
+    pb = (min(xs), min(ys), max(xs), max(ys))
     selected = []
-    for stroke in page.strokes:
-        if not stroke.points:
+    for stroke in (page.strokes if strokes is None else strokes):
+        pts = stroke.points
+        if not pts:
             continue
-        inside = sum(point_in_polygon(p, polygon) for p in stroke.points)
-        if inside / len(stroke.points) > min_fraction:
+        b = points_bounds(pts)
+        if b is None or b[2] < pb[0] or b[0] > pb[2] or b[3] < pb[1] or b[1] > pb[3]:
+            continue
+        n = len(pts)
+        threshold = min_fraction * n
+        inside = 0
+        for i, p in enumerate(pts):
+            if pb[0] <= p.x <= pb[2] and pb[1] <= p.y <= pb[3] \
+                    and _pip_xy(p.x, p.y, xs, ys):
+                inside += 1
+                if inside > threshold:
+                    break
+            if inside + (n - i - 1) <= threshold:
+                break  # even all remaining points inside cannot select it
+        else:
+            if inside <= threshold:
+                continue
+        if inside > threshold:
             selected.append(stroke)
     return selected
+
+
+class StrokeSpatialIndex:
+    """Uniform-grid index over stroke bounding boxes for coarse queries.
+
+    Build once per page state, then ask for candidate strokes overlapping a
+    rect/point — exact tests (lasso fraction, eraser distance) still run on
+    the candidates only. Strokes spanning many cells go in an always-checked
+    ``large`` list. The index is a snapshot: rebuild when strokes move
+    (the canvas keys it on stroke id + points identity/length). Candidate
+    order is cell order, not page order — fine for set membership queries.
+    """
+
+    __slots__ = ("cell_size", "_cells", "_large", "_bounds")
+
+    def __init__(self, strokes, cell_size: float = 256.0) -> None:
+        self.cell_size = float(cell_size) or 256.0
+        self._cells: dict[tuple[int, int], list[Stroke]] = {}
+        self._large: list[Stroke] = []
+        self._bounds: dict[str, tuple[float, float, float, float]] = {}
+        for stroke in strokes:
+            b = points_bounds(stroke.points)
+            if b is None:
+                continue
+            self._bounds[stroke.id] = b
+            cx0, cy0 = self._cell(b[0]), self._cell(b[1])
+            cx1, cy1 = self._cell(b[2]), self._cell(b[3])
+            if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 64:
+                self._large.append(stroke)
+                continue
+            for cx in range(cx0, cx1 + 1):
+                for cy in range(cy0, cy1 + 1):
+                    self._cells.setdefault((cx, cy), []).append(stroke)
+
+    def _cell(self, v: float) -> int:
+        return int(math.floor(v / self.cell_size))
+
+    def bounds_of(self, stroke_id: str):
+        return self._bounds.get(stroke_id)
+
+    def __len__(self) -> int:
+        return len(self._bounds)
+
+    def candidates_in_rect(self, min_x: float, min_y: float,
+                           max_x: float, max_y: float) -> list[Stroke]:
+        cx0, cy0 = self._cell(min_x), self._cell(min_y)
+        cx1, cy1 = self._cell(max_x), self._cell(max_y)
+        out: list[Stroke] = []
+        seen: set[str] = set()
+        n_cells = (cx1 - cx0 + 1) * (cy1 - cy0 + 1)
+        if n_cells <= max(64, len(self._cells)):
+            keys = ((cx, cy) for cx in range(cx0, cx1 + 1)
+                    for cy in range(cy0, cy1 + 1))
+        else:  # huge query rect: scan occupied cells instead of the range
+            keys = (k for k in self._cells
+                    if cx0 <= k[0] <= cx1 and cy0 <= k[1] <= cy1)
+        for key in keys:
+            for stroke in self._cells.get(key, ()):
+                if stroke.id not in seen:
+                    seen.add(stroke.id)
+                    out.append(stroke)
+        out.extend(self._large)
+        return out
+
+    def candidates_at(self, x: float, y: float, radius: float) -> list[Stroke]:
+        return self.candidates_in_rect(x - radius, y - radius,
+                                       x + radius, y + radius)
