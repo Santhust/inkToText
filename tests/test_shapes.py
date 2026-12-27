@@ -10,6 +10,7 @@ import textwrap
 from inktotext.model.geometry import (
     constrain_shape_point,
     points_bounds,
+    recognize_shape,
     shape_points,
 )
 from inktotext.model.types import Point
@@ -130,6 +131,85 @@ def test_constrain_line_snaps_45_preserving_length():
     assert constrain_shape_point("bogus", Point(0, 0), Point(9, 9)).x == 9
 
 
+def _freehand(seq):
+    """Points with small deterministic wobble, like a real pen stroke."""
+    return [Point(x + ((i * 7) % 3 - 1) * 1.5, y + ((i * 11) % 3 - 1) * 1.5,
+                  0.6, i * 0.01)
+            for i, (x, y) in enumerate(seq)]
+
+
+def _along(corners, step=25.0, close=False):
+    pts = []
+    ring = corners + [corners[0]] if close else corners
+    for (x0, y0), (x1, y1) in zip(ring, ring[1:]):
+        n = max(2, round(math.hypot(x1 - x0, y1 - y0) / step))
+        pts.extend((x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n)
+                   for i in range(n))
+    pts.append(ring[-1])
+    return pts
+
+
+def _near(pts, x, y, tol=5.0):
+    return any(math.hypot(p.x - x, p.y - y) < tol for p in pts)
+
+
+def test_recognize_wobbly_line():
+    pts = _freehand([(i * 10, i * 3) for i in range(41)])
+    found = recognize_shape(pts)
+    assert found is not None and found[0] == "line"
+    assert len(found[1]) == 2
+    assert _near(found[1], 0, 0) and _near(found[1], 400, 120)
+
+
+def test_recognize_wobbly_rect_ellipse_triangle():
+    rect = _freehand(_along([(100, 100), (500, 100), (500, 400), (100, 400)],
+                             close=True))
+    found = recognize_shape(rect)
+    assert found is not None and found[0] == "rect"
+    assert found[1][0] == found[1][-1], "closed"
+    for got, want in zip(points_bounds(found[1]), (100, 100, 500, 400)):
+        assert abs(got - want) < 5
+
+    ellipse = _freehand([(300 + 200 * math.cos(2 * math.pi * i / 72),
+                          250 + 150 * math.sin(2 * math.pi * i / 72))
+                         for i in range(73)])
+    found = recognize_shape(ellipse)
+    assert found is not None and found[0] == "ellipse"
+    assert found[1][0] == found[1][-1]
+    for got, want in zip(points_bounds(found[1]), (100, 100, 500, 400)):
+        assert abs(got - want) < 5
+
+    tri = _freehand(_along([(100, 400), (500, 400), (300, 100)], close=True))
+    found = recognize_shape(tri)
+    assert found is not None and found[0] == "triangle"
+    assert found[1][0] == found[1][-1]
+    for corner in ((100, 400), (500, 400), (300, 100)):
+        assert _near(found[1], *corner), corner
+
+
+def test_recognize_arrow_single_stroke():
+    shaft = [(i * 12.5, 0) for i in range(33)]  # tail -> tip (400, 0)
+    head = [(360, -40), (400, 0), (360, 40)]    # tip -> barb -> tip -> barb
+    found = recognize_shape(_freehand(shaft + head), stroke_width=7.5)
+    assert found is not None and found[0] == "arrow"
+    assert _near(found[1], 400, 0), "tip preserved"
+    # Regenerated head: width-based 60-unit head, ±28° barbs.
+    s28, c28 = math.sin(math.radians(28)), math.cos(math.radians(28))
+    assert _near(found[1], 400 - 60 * c28, 60 * s28)
+
+
+def test_recognize_rejects_unconfident_strokes():
+    sine = _freehand([(100 + 8 * i, 200 + 60 * math.sin(i / 6))
+                      for i in range(51)])
+    assert recognize_shape(sine) is None
+    hooked = _freehand(_along([(0, 0), (300, 0), (310, 60)]))
+    assert recognize_shape(hooked) is None
+    open_u = _freehand(_along([(100, 100), (500, 100), (500, 400), (100, 400)]))
+    assert recognize_shape(open_u) is None
+    assert recognize_shape(_freehand([(0, 0), (20, 6)])) is None  # too small
+    assert recognize_shape([]) is None
+
+
 _SCRIPT = textwrap.dedent(
     """
     from PySide6.QtGui import QUndoStack
@@ -194,6 +274,52 @@ _SCRIPT = textwrap.dedent(
     assert {(100.0, 800.0), (400.0, 800.0), (100.0, 1100.0)} <= coords, "origin + tips"
     stack.undo(); assert len(page.strokes) == 4, "undo removes axes"
     stack.redo(); assert len(page.strokes) == 5, "redo restores axes"
+
+    # --- Recognize freehand: wobbly rect snaps perfect, squiggle kept as-is
+    import math as _m
+
+    def freehand(tool, pts):
+        v.set_tool(tool)
+        v._begin(tool, "mouse", pts[0])
+        for p in pts[1:]:
+            v._continue(p)
+        v._finish()
+
+    def wobble(seq):
+        return [Point(x + ((i * 7) % 3 - 1) * 1.5, y + ((i * 11) % 3 - 1) * 1.5)
+                for i, (x, y) in enumerate(seq)]
+
+    def along(corners):
+        out = []
+        for (x0, y0), (x1, y1) in zip(corners, corners[1:]):
+            n = max(2, round(_m.hypot(x1 - x0, y1 - y0) / 25))
+            out.extend(Point(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n)
+                       for i in range(n))
+        out.append(Point(*corners[-1]))
+        return out
+
+    rect_pts = wobble([(p.x, p.y) for p in along(
+        [(600, 100), (1000, 100), (1000, 400), (600, 400), (600, 100)])])
+    freehand(Tool.RECOGNIZE, rect_pts)
+    s = page.strokes[-1]
+    assert s.points[0] == s.points[-1], "recognized rect closed"
+    assert len(s.points) < len(rect_pts), "snapped, not the raw wobble"
+    assert s.color == "#b91c1c" and s.base_width == 7.5, "pen snapshot kept"
+    rb = points_bounds(s.points)
+    assert abs(rb[0] - 600) < 5 and abs(rb[2] - 1000) < 5, rb
+    stack.undo(); stack.redo()
+    assert page.strokes[-1].points[0] == page.strokes[-1].points[-1], "undo/redo keep snap"
+
+    sine_pts = wobble([(600 + 8 * i, 600 + 60 * __import__("math").sin(i / 6))
+                       for i in range(51)])
+    freehand(Tool.RECOGNIZE, sine_pts)
+    s = page.strokes[-1]
+    assert s.points[0] != s.points[-1] and len(s.points) > 20, "squiggle kept as drawn"
+
+    # Plain pen never recognizes, even a perfect-looking wobble rect.
+    freehand(Tool.PEN, rect_pts)
+    s = page.strokes[-1]
+    assert len(s.points) >= len(rect_pts) - 2, "pen stroke untouched"
 
     # --- Degenerate clicks add nothing
     n = len(page.strokes)

@@ -345,6 +345,195 @@ def shape_points(kind: str, a: Point, b: Point,
     return []
 
 
+# ------------------------------------------------------- shape recognition
+# Freehand stroke -> perfect shape, confidence-gated: returns None (keep the
+# stroke as drawn) unless one interpretation fits clearly. Fit errors are
+# measured against the stroke's own size so thresholds scale-invariant-ish.
+
+_XY = tuple[float, float]
+
+
+def _dedupe_xy(points: list[Point], eps: float = 1.0) -> list[_XY]:
+    pts: list[_XY] = []
+    for p in points:
+        if not pts or math.hypot(p.x - pts[-1][0], p.y - pts[-1][1]) >= eps:
+            pts.append((p.x, p.y))
+    return pts
+
+
+def _seg_dist_xy(p: _XY, a: _XY, b: _XY) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0:
+        return math.hypot(p[0] - a[0], p[1] - a[1])
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length_sq))
+    return math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy))
+
+
+def _path_length(pts: list[_XY]) -> float:
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+
+
+def _rms(values: list[float]) -> float:
+    return math.sqrt(sum(v * v for v in values) / len(values)) if values else 0.0
+
+
+def _rdp_indices(pts: list[_XY], eps: float) -> list[int]:
+    """Ramer–Douglas–Peucker simplification; indices of the kept points."""
+    if len(pts) <= 2:
+        return list(range(len(pts)))
+    keep = {0, len(pts) - 1}
+    stack = [(0, len(pts) - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j - i < 2:
+            continue
+        a, b = pts[i], pts[j]
+        seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
+        worst, worst_i = -1.0, -1
+        for k in range(i + 1, j):
+            if seg_len > 0:
+                d = abs((pts[k][0] - a[0]) * (b[1] - a[1])
+                        - (pts[k][1] - a[1]) * (b[0] - a[0])) / seg_len
+            else:  # closed chain: endpoints coincide
+                d = math.hypot(pts[k][0] - a[0], pts[k][1] - a[1])
+            if d > worst:
+                worst, worst_i = d, k
+        if worst_i >= 0 and worst > eps:
+            keep.add(worst_i)
+            stack.append((i, worst_i))
+            stack.append((worst_i, j))
+    return sorted(keep)
+
+
+def _recognize_closed(pts: list[_XY], diag: float,
+                      stroke_width: float) -> tuple[str, list[Point]] | None:
+    """Rect / ellipse / triangle from a closed loop, by fit-error score
+    (RMS error in units of the bbox diagonal; lowest passing score wins)."""
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    rx, ry = (x1 - x0) / 2.0, (y1 - y0) / 2.0
+    if rx <= 0 or ry <= 0:
+        return None
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    candidates: list[tuple[float, str, list[Point]]] = []
+
+    radial = [abs(math.hypot((x - cx) / rx, (y - cy) / ry) - 1.0) for x, y in pts]
+    if _rms(radial) < 0.08 and max(radial) < 0.25:
+        score = _rms(radial) * math.sqrt(rx * ry) / diag
+        candidates.append((score, "ellipse",
+                           ellipse_stroke_points(Point(x0, y0), Point(x1, y1))))
+
+    edges = [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)),
+             ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))]
+    dists = [min(_seg_dist_xy(p, a, b) for a, b in edges) for p in pts]
+    if _rms(dists) / diag < 0.035 and max(dists) / diag < 0.12:
+        candidates.append((_rms(dists) / diag, "rect",
+                           rect_stroke_points(Point(x0, y0), Point(x1, y1))))
+
+    approx = _rdp_indices(pts + [pts[0]], eps=0.03 * diag)
+    verts = [pts[i] for i in approx[:-1]]  # drop the duplicated closing point
+    if len(verts) == 3:
+        tri_edges = [(verts[i], verts[(i + 1) % 3]) for i in range(3)]
+        tdists = [min(_seg_dist_xy(p, a, b) for a, b in tri_edges) for p in pts]
+        sharp = all(
+            15.0 < math.degrees(math.acos(max(-1.0, min(1.0,
+                ((verts[i - 1][0] - verts[i][0]) * (verts[(i + 1) % 3][0] - verts[i][0])
+                 + (verts[i - 1][1] - verts[i][1]) * (verts[(i + 1) % 3][1] - verts[i][1]))
+                / max(1e-9, math.hypot(verts[i - 1][0] - verts[i][0],
+                                       verts[i - 1][1] - verts[i][1])
+                      * math.hypot(verts[(i + 1) % 3][0] - verts[i][0],
+                                   verts[(i + 1) % 3][1] - verts[i][1])))))) < 165.0
+            for i in range(3))
+        if sharp and _rms(tdists) / diag < 0.035 and max(tdists) / diag < 0.12:
+            corners = [Point(x, y) for x, y in verts]
+            candidates.append((_rms(tdists) / diag, "triangle",
+                               _planted(corners + [corners[0]])))
+    if not candidates:
+        return None
+    _score, kind, points = min(candidates, key=lambda c: c[0])
+    return kind, points
+
+
+def _recognize_arrow(pts: list[_XY], stroke_width: float) -> tuple[str, list[Point]] | None:
+    """Single-stroke arrow: straight shaft, then a V head traced as
+    tip -> barb -> tip -> barb. Strict pattern, so hooks/serifs don't pass."""
+    idx = _rdp_indices(pts, eps=max(2.0, 0.02 * _path_length(pts)))
+    verts = [pts[i] for i in idx]
+    if len(verts) < 5:
+        return None
+    a = verts[0]
+    tip_pos = max(range(len(verts)),
+                  key=lambda i: math.hypot(verts[i][0] - a[0], verts[i][1] - a[1]))
+    if tip_pos < 1 or tip_pos != len(verts) - 4:
+        return None
+    tip, barb1, retip, barb2 = verts[tip_pos], verts[tip_pos + 1], verts[tip_pos + 2], verts[tip_pos + 3]
+    shaft = math.hypot(tip[0] - a[0], tip[1] - a[1])
+    if shaft < 40.0:
+        return None
+    ux, uy = (tip[0] - a[0]) / shaft, (tip[1] - a[1]) / shaft
+    v1 = (barb1[0] - tip[0], barb1[1] - tip[1])
+    v2 = (barb2[0] - tip[0], barb2[1] - tip[1])
+    d1, d2 = math.hypot(*v1), math.hypot(*v2)
+    if not (0.07 * shaft <= d1 <= 0.5 * shaft and 0.07 * shaft <= d2 <= 0.5 * shaft):
+        return None
+    if v1[0] * ux + v1[1] * uy > -0.5 * d1 or v2[0] * ux + v2[1] * uy > -0.5 * d2:
+        return None  # barbs must point back along the shaft
+    if ux * v1[1] - uy * v1[0] == 0 or (ux * v1[1] - uy * v1[0]) * (ux * v2[1] - uy * v2[0]) > 0:
+        return None  # barbs on opposite sides of the shaft
+    cosang = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (d1 * d2)))
+    if not (35.0 < math.degrees(math.acos(cosang)) < 120.0):
+        return None
+    if math.hypot(retip[0] - tip[0], retip[1] - tip[1]) > 0.18 * shaft:
+        return None  # head must return to the tip between barbs
+    shaft_pts = pts[: idx[tip_pos] + 1]
+    devs = [_seg_dist_xy(p, a, tip) for p in shaft_pts]
+    if max(devs) > max(5.0, 0.05 * shaft) or _rms(devs) > max(2.0, 0.02 * shaft):
+        return None
+    return "arrow", arrow_stroke_points(Point(*a), Point(*tip), stroke_width)
+
+
+def _recognize_line(pts: list[_XY]) -> tuple[str, list[Point]] | None:
+    a, b = pts[0], pts[-1]
+    length = math.hypot(b[0] - a[0], b[1] - a[1])
+    if length < 30.0:
+        return None
+    devs = [_seg_dist_xy(p, a, b) for p in pts]
+    if max(devs) > max(4.0, 0.035 * length) or _rms(devs) > max(2.0, 0.015 * length):
+        return None
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    ts = [((p[0] - a[0]) * ux + (p[1] - a[1]) * uy) / length for p in pts]
+    backtracks = sum(1 for t0, t1 in zip(ts, ts[1:]) if t1 - t0 < -0.01)
+    if backtracks > max(1, 0.1 * (len(ts) - 1)):
+        return None
+    return "line", line_stroke_points(Point(*a), Point(*b))
+
+
+def recognize_shape(points: list[Point],
+                    stroke_width: float = ARROW_DEFAULT_STROKE_WIDTH) -> tuple[str, list[Point]] | None:
+    """Recognize a freehand stroke as ('line'|'rect'|'ellipse'|'arrow'|
+    'triangle', perfect stroke points), sized by *stroke_width* for arrow
+    heads. None when nothing fits confidently (caller keeps the original)."""
+    pts = _dedupe_xy(points)
+    if len(pts) < 2:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+    if diag < 30.0:
+        return None
+    gap = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+    if len(pts) >= 4 and gap <= 0.18 * diag and _path_length(pts) >= 1.9 * diag:
+        closed = _recognize_closed(pts, diag, stroke_width)
+        if closed is not None:
+            return closed
+    arrow = _recognize_arrow(pts, stroke_width)
+    if arrow is not None:
+        return arrow
+    return _recognize_line(pts)
+
+
 def constrain_shape_point(kind: str, anchor: Point, point: Point) -> Point:
     """Shift-drag constraint from *anchor* to *point*: square/circle for
     rect/ellipse and equal-length axes (side = larger axis, drag signs

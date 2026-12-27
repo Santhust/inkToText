@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from inktotext.io.pdf_export import export_pdf as render_pdf_to_file
 from inktotext.io.png_export import export_png as render_png_to_file
 from inktotext.io.svg_export import export_svg, export_svg_pages
-from inktotext.model.geometry import StrokeSpatialIndex, constrain_shape_point, ellipse_polygon, point_in_polygon, point_in_rect_expanded, points_bounds, rect_polygon, rotate_points, shape_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
+from inktotext.model.geometry import StrokeSpatialIndex, constrain_shape_point, ellipse_polygon, point_in_polygon, point_in_rect_expanded, points_bounds, recognize_shape, rect_polygon, rotate_points, shape_points, snap_angle, stroke_hit_by_eraser, strokes_inside_polygon, translate_points
 from inktotext.model.types import ImageBlock, Page, Point, Stroke, TextBlock
 from inktotext.ui.commands import AddImageCommand, AddStrokeCommand, AddTextCommand, RemoveImagesCommand, RemoveStrokesCommand, RemoveTextsCommand, UpdateImageCommand, UpdateStrokesCommand, UpdateTextCommand
 from inktotext.ui.cursor import make_eraser_cursor, make_pointer_cursor
@@ -47,6 +47,7 @@ ERASER_RADIUS_PX = 14.0    # on-screen brush radius, converted to scene units
 ZOOM_MIN, ZOOM_MAX = 0.05, 16.0
 SEL_BOX_PAD_PX = 10.0      # selection box padding around the ink (screen px)
 SEL_HIT_TOLERANCE_PX = 6.0  # grab tolerance for the selection box (screen px)
+CLICK_HIT_TOLERANCE_PX = 8.0  # grab tolerance for click-selecting an object
 SEL_HANDLE_RADIUS_PX = 9.0  # rotate-handle radius (screen px)
 SEL_HANDLE_GAP_PX = 30.0   # handle centre distance above the box (screen px)
 SEL_MOVE_THRESHOLD_SQ = 16.0  # scene units^2, mirrors the text-drag threshold
@@ -66,6 +67,7 @@ class Tool(Enum):
     LINE = "line"
     ARROW = "arrow"
     AXES = "axes"
+    RECOGNIZE = "recognize"  # freehand pen stroke, snapped to a shape on lift
 
 
 SELECT_TOOLS = frozenset({Tool.LASSO, Tool.RECT_SELECT, Tool.ELLIPSE_SELECT})
@@ -119,6 +121,7 @@ class CanvasView(QGraphicsView):
         self._mode: Tool | None = None
         self._input_source: str | None = None  # "tablet" | "mouse"
         self._building: Stroke | None = None
+        self._recognize_raw: list[Point] = []  # pre-filter samples, RECOGNIZE mode only
         self._live_item: StrokeItem | None = None
         self._pen_events_seen = 0
         self._dedup_dropped = 0
@@ -350,7 +353,7 @@ class CanvasView(QGraphicsView):
             focused.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
             focused.clearFocus()
         self._tool = tool
-        if tool is Tool.PEN:
+        if tool in (Tool.PEN, Tool.RECOGNIZE):
             self._refresh_pen_cursor(force=True)
         elif tool is Tool.ERASER:
             # Circle sized to the actual eraser brush footprint.
@@ -814,31 +817,69 @@ class CanvasView(QGraphicsView):
             self._scene.addItem(handle)
             self._sel_handle_item = handle
 
-    def _sel_press(self, point: Point, source: str) -> bool:
+    def _object_at(self, point: Point) -> str | None:
+        """Topmost object under *point*: images/texts by bounding rect,
+        strokes by ink-proximity (screen-space tolerance)."""
+        tol = self._px_to_scene(CLICK_HIT_TOLERANCE_PX)
+        for block in reversed(self._page.images):
+            if (item := self._image_items.get(block.id)) is not None \
+                    and item.sceneBoundingRect().contains(point.x, point.y):
+                return block.id
+        for block in reversed(self._page.texts):
+            if (item := self._text_items.get(block.id)) is not None \
+                    and item.sceneBoundingRect().contains(point.x, point.y):
+                return block.id
+        candidates = {s.id for s in self._spatial_index().candidates_at(
+            point.x, point.y, tol)}
+        for stroke in reversed(self._page.strokes):
+            if stroke.id in candidates and stroke_hit_by_eraser(stroke, point, tol):
+                return stroke.id
+        return None
+
+    def _sel_press(self, point: Point, source: str, modifiers=None) -> bool:
         """Start a selection move/rotate drag when the press lands on the
-        handle or inside the selection box. False -> caller starts a
-        new marquee (lasso / rect / ellipse)."""
+        handle or inside the selection box; a press directly on an object
+        selects it first (Shift/Ctrl toggles it in/out of the selection).
+        False -> caller starts a new marquee (lasso / rect / ellipse)."""
         # Gate selection to the page rect; ignore presses outside.
         if not self._page_contains(point):
             return False
-        if self._tool not in SELECT_TOOLS or not self._selected or self._editing_item is not None:
+        if self._tool not in SELECT_TOOLS or self._editing_item is not None:
             return False
-        rect = self._selection_rect()
-        if rect is None:
-            return False
-        center = rect.center()
         kind = None
-        if self._sel_handle_item is not None:
+        rect = self._selection_rect() if self._selected else None
+        if rect is not None and self._sel_handle_item is not None:
             hx, hy, hr = self._handle_geometry(rect)
             hit_r = hr + self._px_to_scene(SEL_HIT_TOLERANCE_PX)
             if (point.x - hx) ** 2 + (point.y - hy) ** 2 <= hit_r ** 2:
                 kind = "rotate"
         if kind is None:
-            tol = self._px_to_scene(SEL_HIT_TOLERANCE_PX)
-            if rect.adjusted(-tol, -tol, tol, tol).contains(point.x, point.y):
+            hit_id = self._object_at(point)
+            additive = modifiers is not None and bool(modifiers & (
+                Qt.KeyboardModifier.ShiftModifier
+                | Qt.KeyboardModifier.ControlModifier))
+            if hit_id is not None and additive:
+                new_selected = set(self._selected)
+                if hit_id in new_selected:
+                    new_selected.discard(hit_id)
+                    self._apply_selection(new_selected)
+                    return True  # toggled off; handled, but no drag to start
+                new_selected.add(hit_id)
+                self._apply_selection(new_selected)
                 kind = "move"
+            elif hit_id is not None and hit_id not in self._selected:
+                self._apply_selection({hit_id})
+                kind = "move"
+            elif rect is not None:
+                tol = self._px_to_scene(SEL_HIT_TOLERANCE_PX)
+                if rect.adjusted(-tol, -tol, tol, tol).contains(point.x, point.y):
+                    kind = "move"
         if kind is None:
             return False
+        rect = self._selection_rect()
+        if rect is None:
+            return False
+        center = rect.center()
         drag_strokes = list(self.selected_strokes())
         drag_texts = list(self.selected_texts())
         drag_images = list(self.selected_images())
@@ -1838,8 +1879,8 @@ class CanvasView(QGraphicsView):
         return self._tool
 
     # -- stroke lifecycle --------------------------------------------------
-    def _begin_pen(self, first: Point) -> None:
-        self._mode = Tool.PEN
+    def _begin_pen(self, first: Point, mode: Tool = Tool.PEN) -> None:
+        self._mode = mode  # PEN, or RECOGNIZE (drawing identical, snapped on lift)
         # Fresh filter state seeded from this pen-down's raw point, so no
         # state (or curve) can leak in from a previous stroke.
         self._input_filter.reset()
@@ -1847,6 +1888,9 @@ class CanvasView(QGraphicsView):
         self._dedup_dropped = 0
         self._resumed_after_barrel = False
         self._last_raw_point = first
+        # Recognition runs on raw samples: the input filter cuts corners by
+        # tens of units, which would defeat the fit thresholds.
+        self._recognize_raw = [first] if mode is Tool.RECOGNIZE else []
         first = self._input_filter.filter(first)  # first point passes through
         self._building = Stroke(color=self._pen_color, base_width=self._pen_size)
         self._building.points.append(first)
@@ -1913,8 +1957,8 @@ class CanvasView(QGraphicsView):
     def _begin(self, mode: Tool, source: str, first: Point,
                via_barrel: bool = False) -> None:
         self._mode, self._input_source = mode, source
-        if mode is Tool.PEN:
-            self._begin_pen(first)
+        if mode in (Tool.PEN, Tool.RECOGNIZE):
+            self._begin_pen(first, mode)
         elif mode is Tool.ERASER:
             self._begin_erase(first, via_barrel=via_barrel)
         elif mode is Tool.LASSO:
@@ -1966,7 +2010,7 @@ class CanvasView(QGraphicsView):
         if not self._page_contains(point):
             # If the stroke was already started inside, just stop adding points;
             # the stroke may resume when the pen re-enters the page.
-            if self._mode is Tool.PEN and self._building is not None:
+            if self._mode in (Tool.PEN, Tool.RECOGNIZE) and self._building is not None:
                 return
             # For other modes, simply ignore the out-of-page point.
             # Shape drags are the exception: they clamp to the page edge.
@@ -1975,9 +2019,11 @@ class CanvasView(QGraphicsView):
             elif self._mode is Tool.ERASER or self._mode is Tool.LASSO or self._mode in SELECT_TOOLS:
                 return
             # mode is None or something else — fall through (should not happen here)
-        if self._mode is Tool.PEN and self._building is not None:
+        if self._mode in (Tool.PEN, Tool.RECOGNIZE) and self._building is not None:
             self._pen_events_seen += 1
             self._last_raw_point = point  # remember pre-filter sample for flush
+            if self._mode is Tool.RECOGNIZE:
+                self._recognize_raw.append(point)
             point = self._input_filter.filter(point)
             if self._far_enough(self._building.points, point):
                 self._building.points.append(point)
@@ -2037,7 +2083,7 @@ class CanvasView(QGraphicsView):
             stroke.points.append(raw)
 
     def _finish(self) -> None:
-        if self._mode is Tool.PEN and self._building is not None:
+        if self._mode in (Tool.PEN, Tool.RECOGNIZE) and self._building is not None:
             if self._live_item is not None:
                 self._scene.removeItem(self._live_item)
             stroke, self._building, self._live_item = self._building, None, None
@@ -2050,11 +2096,19 @@ class CanvasView(QGraphicsView):
                     logger.debug("discard stray resumed-after-barrel point")
                 else:
                     self._log_stroke_stats(stroke)
+                    label = "Add stroke"
+                    if self._mode is Tool.RECOGNIZE:
+                        found = recognize_shape(
+                            self._recognize_raw or stroke.points, stroke.base_width)
+                        if found is not None:
+                            kind, stroke.points = found
+                            label = f"Recognize {kind}"
                     self._undo_stack.push(AddStrokeCommand(
                         self._page, stroke, self._on_stroke_added,
-                        self._on_stroke_removed))
+                        self._on_stroke_removed, label))
             self._resumed_after_barrel = False
             self._last_raw_point = None
+            self._recognize_raw = []
         elif self._mode is Tool.ERASER:
             self._commit_erase()  # also clears _barrel_erasing
         elif self._mode in SELECT_TOOLS:
@@ -2105,6 +2159,7 @@ class CanvasView(QGraphicsView):
         self._barrel_erasing = False
         self._resumed_after_barrel = False
         self._last_raw_point = None
+        self._recognize_raw = []
         self._lasso_points = []
         self._select_anchor = self._select_current = None
         self._shape_anchor = self._shape_current = None
@@ -2315,7 +2370,7 @@ class CanvasView(QGraphicsView):
                 event.accept()
                 return
             if not eraser_tip and not barrel_held and self._tool in SELECT_TOOLS \
-                    and self._sel_press(point, "tablet"):
+                    and self._sel_press(point, "tablet", event.modifiers()):
                 pass  # selection move/rotate drag started; moves follow below
             elif self._tool is Tool.PAN:
                 self._begin_pan(event.position())
@@ -2400,7 +2455,7 @@ class CanvasView(QGraphicsView):
             else:
                 event.accept()
             return
-        if self._tool in SELECT_TOOLS and self._sel_press(point, "mouse"):
+        if self._tool in SELECT_TOOLS and self._sel_press(point, "mouse", event.modifiers()):
             event.accept()
             return
         self._begin(self._tool, "mouse", point)

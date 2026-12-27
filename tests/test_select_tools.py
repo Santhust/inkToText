@@ -37,6 +37,18 @@ _SCRIPT = textwrap.dedent(
         view._finish()
 
 
+    def click(view, tool, pt, modifiers=None):
+        # Simulate the real mouse path: _sel_press gets first chance.
+        view.set_tool(tool)
+        p = Point(*pt)
+        if view._sel_press(p, "mouse", modifiers):
+            view._sel_release(p)
+            return
+        view._begin(tool, "mouse", p)
+        view._continue(p)
+        view._finish()
+
+
     # --- Rect select: stroke centre rule via polygon, text/image by centre
     inside = Stroke(points=[Point(10, 10), Point(20, 20)])
     outside = Stroke(points=[Point(500, 500), Point(510, 510)])
@@ -87,6 +99,57 @@ _SCRIPT = textwrap.dedent(
     assert v._sel_box_item is not None, "overlay under rect tool"
     v.set_tool(Tool.PEN)
     assert v._sel_box_item is None, "overlay hidden under pen tool"
+
+    # --- Click-to-select: object click selects it alone, empty click clears
+    from PySide6.QtCore import Qt
+    s1 = Stroke(points=[Point(10, 10), Point(110, 10)])
+    s2 = Stroke(points=[Point(10, 110), Point(110, 110)])
+    t1 = TextBlock(x=200, y=200, text="hello")
+    i1 = ImageBlock(x=300, y=300, width=60, height=40)
+    v, stack, page = make([s1, s2], [t1], [i1])
+    click(v, Tool.LASSO, (60, 10))
+    assert [s.id for s in v.selected_strokes()] == [s1.id], "click selects stroke"
+    assert v._sel_box_item is not None, "overlay after click"
+    click(v, Tool.RECT_SELECT, (60, 110), Qt.KeyboardModifier.ShiftModifier)
+    assert [s.id for s in v.selected_strokes()] == [s1.id, s2.id], "Shift-click adds"
+    click(v, Tool.LASSO, (60, 10), Qt.KeyboardModifier.ControlModifier)
+    assert [s.id for s in v.selected_strokes()] == [s2.id], "Ctrl-click toggles off"
+    assert v._sel_drag is None, "toggle-off starts no drag"
+    click(v, Tool.LASSO, (60, 10))
+    assert [s.id for s in v.selected_strokes()] == [s1.id], "plain click replaces"
+    tc = v._text_items[t1.id].sceneBoundingRect().center()
+    click(v, Tool.ELLIPSE_SELECT, (tc.x(), tc.y()))
+    assert [t.id for t in v.selected_texts()] == [t1.id], "click selects text"
+    assert v.selected_strokes() == []
+    ic = v._image_items[i1.id].sceneBoundingRect().center()
+    click(v, Tool.LASSO, (ic.x(), ic.y()))
+    assert [i.id for i in v.selected_images()] == [i1.id], "click selects image"
+    click(v, Tool.LASSO, (500, 500))
+    assert v._selected == set(), "empty click clears"
+
+    # --- Click then drag moves the clicked object (no prior marquee needed)
+    v, stack, page = make([s1])
+    click(v, Tool.RECT_SELECT, (60, 10))
+    assert [s.id for s in v.selected_strokes()] == [s1.id]
+    v2s = page.get_stroke(s1.id)
+    # click() already released; press again (now selected) and drag
+    assert v._sel_press(Point(60, 10), "mouse")
+    v._sel_move(Point(80, 30))
+    v._sel_release(Point(80, 30))
+    assert page.get_stroke(s1.id).points[0].x == 30, "click-drag moved"
+    assert page.get_stroke(s1.id).points[0].y == 30, "click-drag moved y"
+
+    # --- Topmost stroke wins; plain click on a selected stroke keeps group
+    low = Stroke(points=[Point(10, 300), Point(110, 300)])
+    high = Stroke(points=[Point(60, 280), Point(60, 320)])
+    v, stack, page = make([low, high])
+    click(v, Tool.LASSO, (60, 300))
+    assert [s.id for s in v.selected_strokes()] == [high.id], "topmost wins"
+    marquee(v, Tool.RECT_SELECT, (0, 250), (200, 350))
+    assert {s.id for s in v.selected_strokes()} == {low.id, high.id}
+    click(v, Tool.LASSO, (60, 300))
+    assert {s.id for s in v.selected_strokes()} == {low.id, high.id}, \\
+        "plain click inside group keeps multi-selection"
 
     print("OK")
     """

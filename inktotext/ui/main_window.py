@@ -76,8 +76,9 @@ SHORTCUTS = [
     ("[ / ]", "Decrease / increase pen size"),
     ("T", "Text tool (click page to type; Esc / Ctrl+Enter to finish)"),
     ("E", "Eraser tool"),
-    ("L / R / C", "Select tools: Lasso (L), Rectangle select (R), Ellipse select (C) — drag a marquee to select; drag inside the selection to move it, drag its top handle to rotate; Shift snaps rotate to 15°"),
+    ("L / R / C", "Select tools: Lasso (L), Rectangle select (R), Ellipse select (C) — drag a marquee to select, or click an object to select just it (Shift/Ctrl+click toggles objects in/out); drag inside the selection to move it, drag its top handle to rotate; Shift snaps rotate to 15°"),
     ("Shift+L / Shift+R / Shift+C / Shift+A / Shift+X", "Shape tools: Line (Shift+L), Rectangle (Shift+R), Ellipse (Shift+C), Arrow (Shift+A — drag tail to tip), X-Y Axes (Shift+X — drag from the origin to the far corner) — drag on the page to draw; hold Shift while dragging for a square/circle, equal-length axes, or a 45°-snapped line/arrow; Esc cancels mid-drag"),
+    ("Shift+S", "Recognize freehand shape: draw roughly with the pen and lift — confident line/rectangle/ellipse/arrow/triangle snaps to the perfect shape (current pen width sizes arrow heads), anything else stays exactly as drawn"),
     ("H", "Pan tool"),
     ("Hold Space + drag", "Pan canvas temporarily"),
     ("Middle-drag", "Pan canvas"),
@@ -273,6 +274,7 @@ class MainWindow(QMainWindow):
             ("Line", Tool.LINE, "Shift+L"),
             ("Arrow", Tool.ARROW, "Shift+A"),
             ("X-Y Axes", Tool.AXES, "Shift+X"),
+            ("Recognize freehand", Tool.RECOGNIZE, "Shift+S"),
         ]
 
         shape_menu = QMenu(self._shape_tool_button)
@@ -807,13 +809,14 @@ class MainWindow(QMainWindow):
         """
         if event.type() != QEvent.Type.KeyPress or event.isAutoRepeat():
             return False
-        # Shift+R/C/L/A/X draw shapes; plain R/C/L select (see _TOOL_KEYS).
+        # Shift+R/C/L/A/X/S draw shapes; plain R/C/L select (see _TOOL_KEYS).
         if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
             tool = {Qt.Key.Key_R: Tool.RECT,
                     Qt.Key.Key_C: Tool.ELLIPSE,
                     Qt.Key.Key_L: Tool.LINE,
                     Qt.Key.Key_A: Tool.ARROW,
-                    Qt.Key.Key_X: Tool.AXES}.get(event.key())
+                    Qt.Key.Key_X: Tool.AXES,
+                    Qt.Key.Key_S: Tool.RECOGNIZE}.get(event.key())
         else:
             tool = _TOOL_KEYS.get(event.key())
         bracket = event.key() in (Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight)
@@ -831,7 +834,8 @@ class MainWindow(QMainWindow):
         if self._in_text_field():
             return False
         if bracket:
-            if self._canvas.tool is not Tool.PEN and self._canvas.tool not in SHAPE_TOOLS:
+            if self._canvas.tool not in (Tool.PEN, Tool.RECOGNIZE) \
+                    and self._canvas.tool not in SHAPE_TOOLS:
                 return False
             factor = 1.15 if event.key() == Qt.Key.Key_BracketRight else 1.0 / 1.15
             size = round(min(20.0, max(0.5, self._canvas.pen_size * factor)), 2)
