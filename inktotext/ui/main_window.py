@@ -1374,6 +1374,7 @@ class MainWindow(QMainWindow):
         self._toolbar.addSeparator()
         self._toolbar.addWidget(QLabel("Pen color:", self._toolbar))
         self._color_button = QToolButton(self._toolbar)
+        self._color_button.setObjectName("pen_color_button")
         self._color_button.setFixedSize(28, 24)
         self._color_button.setToolTip("Pen color")
         menu = QMenu(self._color_button)
@@ -1472,7 +1473,11 @@ class MainWindow(QMainWindow):
         if self._color_button is None:
             return
         current = self._canvas.pen_color.lower()
-        self._color_button.setStyleSheet(f"background-color: {current};")
+        # Scoped to the button by object name: an unscoped stylesheet would
+        # cascade to the child popup QMenu, tinting it with the pen color
+        # instead of the platform theme background.
+        self._color_button.setStyleSheet(
+            f"#pen_color_button {{ background-color: {current}; }}")
         for hex_color, action in self._color_actions.items():
             action.setChecked(hex_color.lower() == current)
 
