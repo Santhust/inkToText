@@ -82,6 +82,9 @@ class StrokeSettings:
     # Last-used pen color (hex), applied to new strokes.
     pen_color: str = "#111111"
 
+    # Last-used pen stroke style, applied to new strokes.
+    pen_style: str = "solid"  # solid | dashed | dotted | dash_dot
+
     # Default font size for new typed text blocks (scene units).
     text_font_size: float = 48.0
 
@@ -113,6 +116,8 @@ class StrokeSettings:
             self.pen_color = "#111111"
         else:
             self.pen_color = self.pen_color.lower()
+        if self.pen_style not in ("solid", "dashed", "dotted", "dash_dot"):
+            self.pen_style = "solid"
 
     def effective_range(self, base_width: float | None = None) -> tuple[float, float]:
         """(min, max) widths for a stroke whose mid-pressure width is

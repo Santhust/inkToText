@@ -57,6 +57,70 @@ def dedupe_points(points, epsilon: float = 0.5) -> list:
     return kept
 
 
+def _xy(p) -> Vec2:
+    return (p[0], p[1]) if isinstance(p, tuple) else (p.x, p.y)
+
+
+def uncovered_segments(points, tolerance: float = 1.0) -> list[tuple[Vec2, Vec2]]:
+    """Sub-segments of the polyline through `points` that do not lie on top
+    of an earlier part of the same polyline.
+
+    Some shapes revisit already-drawn geometry inside one stroke (X-Y axes
+    retraces the x-axis back to the origin; an arrowhead returns tip->barb).
+    Drawn again with a dashed pen, the second pass's dashes land wherever
+    the dash pattern's phase happens to fall along the path — often exactly
+    in the first pass's gaps, so the retraced leg looks solid while legs
+    drawn once look dashed. Dropping the covered portions (rendering only;
+    model points are untouched) keeps every leg's dashes consistent.
+    Portions within `tolerance` scene units of an earlier segment's line
+    count as covered. Consecutive returned segments chain end-to-start
+    wherever the polyline was not interrupted by a covered portion."""
+    pts = [_xy(p) for p in points]
+    drawn: list[tuple[Vec2, Vec2]] = []
+    result: list[tuple[Vec2, Vec2]] = []
+    for a, b in zip(pts, pts[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        if length < 1e-9:
+            continue
+        ux, uy = dx / length, dy / length
+        overlaps: list[tuple[float, float]] = []
+        for c, d in drawn:
+            # Project both ends onto this segment; on its line (within
+            # tolerance) they delimit the covered interval, if any.
+            proj = []
+            covered = True
+            for p in (c, d):
+                rx, ry = p[0] - a[0], p[1] - a[1]
+                if abs(rx * uy - ry * ux) > tolerance:
+                    covered = False
+                    break
+                proj.append(rx * ux + ry * uy)
+            if not covered:
+                continue
+            lo = max(0.0, min(proj))
+            hi = min(length, max(proj))
+            if hi - lo > 1e-9:
+                overlaps.append((lo, hi))
+        overlaps.sort()
+        fresh: list[tuple[float, float]] = []
+        cursor = 0.0
+        for lo, hi in overlaps:
+            if lo > cursor:
+                fresh.append((cursor, lo))
+            cursor = max(cursor, hi)
+        if cursor < length:
+            fresh.append((cursor, length))
+        for s0, s1 in fresh:
+            if s1 - s0 <= 1e-9:
+                continue
+            seg = ((a[0] + ux * s0, a[1] + uy * s0),
+                   (a[0] + ux * s1, a[1] + uy * s1))
+            result.append(seg)
+            drawn.append(seg)
+    return result
+
+
 def smoothed_segments(points, epsilon: float = 0.5) -> list[QuadSegment]:
     """Midpoint-quadratic pieces through `points` (model Point objects)."""
     pts = dedupe_points(list(points), epsilon)

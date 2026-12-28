@@ -71,6 +71,15 @@ PEN_COLORS = [
     ("Slate Gray", "#475569"),
 ]
 
+# Line styles for new pen strokes (value stored on Stroke.style, label shown
+# in the Pen button's dropdown; Edit > Style Selection restyles existing ink).
+PEN_STYLES = [
+    ("solid", "Solid"),
+    ("dashed", "Dashed"),
+    ("dotted", "Dotted"),
+    ("dash_dot", "Dash-dot"),
+]
+
 SHORTCUTS = [
     ("P", "Pen tool"),
     ("[ / ]", "Decrease / increase pen size"),
@@ -187,6 +196,7 @@ class MainWindow(QMainWindow):
         self._zoom_100_action: QAction | None = None
         self._text_size_spin: QSpinBox | None = None
         self._pen_size_spin: QDoubleSpinBox | None = None
+        self._pen_style_actions: dict[str, QAction] = {}
         self._pen_size_slider: QSlider | None = None
         self._build_pages_sidebar()
         self._build_ocr_panel()
@@ -235,8 +245,34 @@ class MainWindow(QMainWindow):
             action.setShortcut(shortcut)
             action.triggered.connect(lambda _checked, t=tool: self._canvas.set_tool(t))
             group.addAction(action)
-            bar.addAction(action)
             self._tool_actions[tool] = action
+            if tool is Tool.PEN:
+                # Split button: the main part selects the Pen (its default
+                # action); the arrow opens a menu choosing the line style
+                # new strokes are drawn in.
+                pen_button = QToolButton(bar)
+                pen_button.setText(label)
+                pen_button.setToolTip(
+                    "Pen tool (P); arrow chooses the line style for new strokes")
+                pen_button.setDefaultAction(action)
+                style_menu = QMenu(pen_button)
+                style_group = QActionGroup(style_menu)
+                style_group.setExclusive(True)
+                for value, style_label in PEN_STYLES:
+                    style_action = QAction(style_label, self)
+                    style_action.setCheckable(True)
+                    style_action.triggered.connect(
+                        lambda _checked=False, s=value: self._set_pen_style(s))
+                    style_group.addAction(style_action)
+                    style_menu.addAction(style_action)
+                    self._pen_style_actions[value] = style_action
+                pen_button.setMenu(style_menu)
+                pen_button.setPopupMode(
+                    QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+                bar.addWidget(pen_button)
+                self._sync_pen_style_ui()
+            else:
+                bar.addAction(action)
         self._tool_actions[Tool.PEN].setChecked(True)
 
         # --- Selection tools dropdown ---
@@ -511,6 +547,8 @@ class MainWindow(QMainWindow):
                 self._text_size_spin.setValue(int(round(self._settings.text_font_size)))
                 self._text_size_spin.blockSignals(False)
             self._canvas.set_pen_color(self._settings.pen_color)
+            self._canvas.set_pen_style(self._settings.pen_style)
+            self._sync_pen_style_ui()
             self._sync_pen_size_ui()
             self._save_stroke_settings()
             self._save_ocr_settings()
@@ -1391,6 +1429,20 @@ class MainWindow(QMainWindow):
         self._settings.pen_color = self._canvas.pen_color
         self._save_stroke_settings()
         self._sync_color_ui()
+
+    def _sync_pen_style_ui(self) -> None:
+        for value, action in self._pen_style_actions.items():
+            action.setChecked(value == self._canvas.pen_style)
+
+    def _set_pen_style(self, style: str) -> None:
+        """Set the style new pen/shape strokes are drawn in (persisted as
+        the last-used pen style) and switch to the Pen tool."""
+        self._canvas.set_pen_style(style)
+        self._settings.pen_style = self._canvas.pen_style
+        self._save_stroke_settings()
+        self._sync_pen_style_ui()
+        self._canvas.set_tool(Tool.PEN)
+        self._tool_actions[Tool.PEN].setChecked(True)
 
     def _on_pen_size_changed(self, value: float, source: str | None = None) -> None:
         size = min(20.0, max(0.5, float(value)))

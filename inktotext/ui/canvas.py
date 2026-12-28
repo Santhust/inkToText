@@ -101,6 +101,9 @@ class CanvasView(QGraphicsView):
 
         self._tool = Tool.PEN
         self._pen_color = "#111111"
+        _saved_style = getattr(self._settings, "pen_style", "solid")
+        self._pen_style: str = _saved_style if _saved_style in (
+            "solid", "dashed", "dotted", "dash_dot") else "solid"
         self._pen_size: float = min(20.0, max(0.5, float(self._settings.pen_size)))
         self._pen_cursor_diameter: int | None = None
         self._pen_cursor_color: str | None = None  # hex; cache key w/ diameter
@@ -182,6 +185,16 @@ class CanvasView(QGraphicsView):
         self._pen_size = min(20.0, max(0.5, float(size)))
         self._settings.pen_size = self._pen_size
         self._refresh_pen_cursor()
+
+    @property
+    def pen_style(self) -> str:
+        return self._pen_style
+
+    def set_pen_style(self, style: str) -> None:
+        if style not in ("solid", "dashed", "dotted", "dash_dot"):
+            style = "solid"
+        self._pen_style = style
+        self._settings.pen_style = style
 
     def _pen_cursor_diameter_px(self) -> int:
         """Pen ring diameter (screen px) from the pure helper in tuning.py:
@@ -705,6 +718,7 @@ class CanvasView(QGraphicsView):
         """Preferences dialog accepted: rebuild filter, cursor, and items."""
         self._settings.validate()
         self._pen_size = min(20.0, max(0.5, float(self._settings.pen_size)))
+        self._pen_style = self._settings.pen_style if hasattr(self._settings, "pen_style") else "solid"
         self._input_filter = self._make_input_filter()
         self.refresh_cursor()
         for item in self._items.values():
@@ -1893,7 +1907,7 @@ class CanvasView(QGraphicsView):
         # tens of units, which would defeat the fit thresholds.
         self._recognize_raw = [first] if mode is Tool.RECOGNIZE else []
         first = self._input_filter.filter(first)  # first point passes through
-        self._building = Stroke(color=self._pen_color, base_width=self._pen_size)
+        self._building = Stroke(color=self._pen_color, base_width=self._pen_size, style=self._pen_style)
         self._building.points.append(first)
         self._live_item = StrokeItem(self._building, settings=self._settings,
                                     live=True)
@@ -2134,7 +2148,7 @@ class CanvasView(QGraphicsView):
                 points = shape_points(mode.value, anchor, current, self._pen_size)
                 if points:
                     stroke = Stroke(points=points, color=self._pen_color,
-                                     base_width=self._pen_size)
+                                     base_width=self._pen_size, style=self._pen_style)
                     labels = {Tool.RECT: "Add rectangle",
                               Tool.ELLIPSE: "Add ellipse",
                               Tool.LINE: "Add line",

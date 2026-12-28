@@ -159,9 +159,19 @@ class StrokeItem(QGraphicsItemGroup):
                 yield self._dot(pts[0], color, segment_width(
                     stroke, pts[0], pts[0], settings) * factor)
                 return
-            path = QPainterPath(QPointF(pts[0].x, pts[0].y))
-            for p in pts[1:]:
-                path.lineTo(QPointF(p.x, p.y))
+            # One path, but portions retracing an earlier leg (X-Y axes
+            # returns along the x-axis) are dropped: a second dashed pass
+            # over the same line would fill the first pass's gaps whenever
+            # its dash phase fell there, making that leg look solid. The
+            # moveTo at each dropped portion also restarts the dash
+            # pattern, so the next leg dashes from its own start.
+            path = QPainterPath()
+            at: tuple[float, float] | None = None  # path's current point
+            for seg_a, seg_b in path_builder.uncovered_segments(pts):
+                if seg_a != at:
+                    path.moveTo(QPointF(seg_a[0], seg_a[1]))
+                path.lineTo(QPointF(seg_b[0], seg_b[1]))
+                at = seg_b
             item = QGraphicsPathItem(path)
             nominal = settings.width_at(settings.default_pressure,
                                         stroke.base_width)
